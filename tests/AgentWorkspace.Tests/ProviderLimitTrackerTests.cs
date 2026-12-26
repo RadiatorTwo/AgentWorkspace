@@ -184,7 +184,7 @@ public sealed class ProviderLimitTrackerTests : IDisposable
         _clock.UtcNow = Now.AddHours(3);
         _tracker.Report("p", Reached("codex", Now.AddDays(1)));
         Assert.Equal(2, _sink.Items.Count);
-        Assert.Equal("Blocked until 2026-01-02 15:00", _sink.Items[1].Detail);
+        Assert.Equal("Blocked until Fri 15:00", _sink.Items[1].Detail);
     }
 
     [Fact]

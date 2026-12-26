@@ -23,6 +23,8 @@ public sealed class TestHost : IAsyncDisposable
     public ServiceProvider Services { get; }
     public MockProvider Coordinator { get; } = new("mockc");
     public MockProvider Worker { get; } = new("mockw");
+    /// <summary>Second worker provider, for fallback chains. No seeded agent uses it.</summary>
+    public MockProvider Worker2 { get; } = new("mockw2");
     public CollectingSink Sink { get; } = new();
     public string DbPath { get; }
     public string Root { get; }
@@ -52,6 +54,7 @@ public sealed class TestHost : IAsyncDisposable
         s.AddSingleton<INotificationSink>(Sink);
         s.AddSingleton<IAgentProvider>(Coordinator);
         s.AddSingleton<IAgentProvider>(Worker);
+        s.AddSingleton<IAgentProvider>(Worker2);
         Services = s.BuildServiceProvider();
     }
 

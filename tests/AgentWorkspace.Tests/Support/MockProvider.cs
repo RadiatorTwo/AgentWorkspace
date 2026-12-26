@@ -25,9 +25,12 @@ public sealed class MockProvider(string id) : IAgentProvider
     public int TurnCount;
     public List<ModelInfo> Models { get; } = [new("mock-default", "Mock", null, ["low", "high", "max"], "low", true)];
 
+    /// <summary>Returned by <see cref="DescribeEffectivePolicy"/>; an item with <see cref="EnforcementKind.Unenforceable"/> makes the provider unusable for the agent.</summary>
+    public List<EffectivePermission> Unenforceable { get; } = [];
+
     public Task<ProviderStatus> GetStatusAsync(CancellationToken ct) => Task.FromResult(new ProviderStatus(true, "mock", "1.0", true, "mock", null));
     public Task<IReadOnlyList<ModelInfo>> ListModelsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<ModelInfo>>(Models);
-    public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => new([]);
+    public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => new([.. Unenforceable]);
 
     public Task<IAgentSession> StartSessionAsync(SessionOptions options, CancellationToken ct)
     {

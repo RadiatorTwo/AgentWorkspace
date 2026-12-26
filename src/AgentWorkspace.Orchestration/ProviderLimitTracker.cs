@@ -1,4 +1,3 @@
-using System.Globalization;
 using AgentWorkspace.Core.Abstractions;
 using AgentWorkspace.Core.Domain;
 using AgentWorkspace.Core.Providers;
@@ -84,7 +83,7 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
             block.Timer = new Timer(_ => OnTimer(providerId, scope, block), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             Arm(block);
         }
-        if (wasFree) notify.Notify(NotificationSeverity.Warning, $"{providerId}: usage limit reached", $"Blocked until {LocalTime(until, now)}", providerId);
+        if (wasFree) notify.Notify(NotificationSeverity.Warning, $"{providerId}: usage limit reached", $"Blocked until {FallbackSelector.FormatUntil(until, now)}", providerId);
         RaiseChanged(providerId);
     }
 
@@ -134,12 +133,6 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
             try { ((Action<string>)handler)(providerId); }
             catch (Exception ex) { Console.Error.WriteLine("event handler failed: " + ex); }
         }
-    }
-
-    private static string LocalTime(DateTimeOffset at, DateTimeOffset now)
-    {
-        var local = at.ToLocalTime();
-        return local.ToString(local.Date == now.ToLocalTime().Date ? "HH:mm" : "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
     }
 
     public void Dispose()

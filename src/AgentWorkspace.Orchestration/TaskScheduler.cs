@@ -23,7 +23,7 @@ public sealed record QueueWait(string Label, string Detail);
 /// </summary>
 public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProjectStore projects, ISessionStore sessions, LiveSessionManager live,
     OrchestrationEvents events, OrchestrationOptions options, GitReader git, INotificationSink notify, ISettingsStore settings, IClock clock,
-    ILogger<TaskScheduler> logger) : IAsyncDisposable
+    IProviderRegistry providers, ProviderLimitTracker limits, ILogger<TaskScheduler> logger) : IAsyncDisposable
 {
     private sealed class Running
     {
@@ -57,11 +57,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async Task StartAsync()
     {
         Paused = await settings.GetAsync(PausedKey).ConfigureAwait(false) == "1";
+        limits.Changed += OnLimitChanged;
         _loop = Task.Run(LoopAsync);
         Signal();
     }
 
     public void Signal() => _signal.Writer.TryWrite(true);
+
+    /// <summary>Also raised when a block expires; nothing else wakes the tasks that wait for it.</summary>
+    private void OnLimitChanged(string providerId) => Signal();
 
     private async Task LoopAsync()
     {
@@ -136,6 +140,23 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 await FinishWithoutRunAsync(t, TaskState.Failed, "failed", agent == null ? $"agent {t.AgentId} no longer exists" : "project no longer exists").ConfigureAwait(false);
                 continue;
             }
+            var session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
+            var choice = FallbackSelector.Choose(agent, session, providers, limits);
+            foreach (var (providerId, problem) in choice.Skipped)
+                logger.LogWarning("Task {Task}: skipped provider {Provider} of agent {Agent}: {Problem}", t.Id, providerId, agent.Id, problem);
+            if (choice.Entry is not { } chosen)
+            {
+                if (choice.Blocked.Count > 0)
+                {
+                    var now = clock.UtcNow;
+                    waits[t.Id] = new QueueWait(agent.Fallbacks.Count == 0 ? "Provider at usage limit" : "All providers at usage limit",
+                        string.Join(", ", choice.Blocked.Select(b => $"{b.ProviderId} until {FallbackSelector.FormatUntil(b.Until, now)}")));
+                }
+                else await FinishWithoutRunAsync(t, TaskState.Failed, "failed", choice.PrimaryProblem!).ConfigureAwait(false);
+                continue;
+            }
+            // From here on the agent is the one that runs: its provider, model and effort are those of the chosen entry.
+            agent = agent with { ProviderId = chosen.ProviderId, Model = chosen.Model, Effort = chosen.Effort };
             var active = _running.Values.ToList();
             if (active.Count(r => r.ProviderId == agent.ProviderId) >= options.PerProviderConcurrency)
             {
@@ -168,7 +189,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 if (t.Intent == AccessIntent.Write) blockedWriters.Add((roots, t));
                 continue;
             }
-            await DispatchAsync(t, agent, project, roots).ConfigureAwait(false);
+            await DispatchAsync(t, agent, choice.ReusesSession ? session : null, project, roots).ConfigureAwait(false);
         }
     }
 
@@ -193,14 +214,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         return !fa.Any(x => fb.Any(y => PathCanonicalizer.Overlaps(x, y)));
     }
 
-    private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, Project project, IReadOnlyList<string> roots)
+    /// <param name="agent">The agent with provider, model and effort of the chosen entry.</param>
+    /// <param name="session">The session to continue, or null to start a new one, which then replaces the task's worker session.</param>
+    private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, AgentSessionRecord? session, Project project, IReadOnlyList<string> roots)
     {
         var entry = new Running { Task = t, ProviderId = agent.ProviderId, Roots = roots };
         if (!_running.TryAdd(t.Id, entry)) return;
         try
         {
             var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false) ?? throw new InvalidOperationException("workflow missing");
-            AgentSessionRecord? session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
             if (session == null)
             {
                 var now = clock.UtcNow;
@@ -440,6 +462,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async Task<TaskRecord> ReleaseAsync(string taskId)
     {
         var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
+        // Other states can be requeued too, but only by the scheduler itself: from here a running task would be dispatched twice.
+        if (t.State != TaskState.Paused) throw new ToolException("invalid_state", $"Only paused tasks can be released; this task is {t.State}.");
         var n = await store.TransitionAsync(taskId, t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued, "released by the user").ConfigureAwait(false);
         events.RaiseTaskChanged(n); Signal(); return n;
     }
@@ -490,6 +514,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        limits.Changed -= OnLimitChanged;
         _stop.Cancel();
         _signal.Writer.TryComplete();
         if (_loop != null) try { await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch (Exception) { }
