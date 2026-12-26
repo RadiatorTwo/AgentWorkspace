@@ -121,6 +121,27 @@
                   <AutoCompleteBox Text="{Binding Effort}" ItemsSource="{Binding EffortOptions}" MinimumPrefixLength="0" FilterMode="None" />
                 </StackPanel>
               </Grid>
+              <TextBlock Text="FALLBACKS" Classes="section" />
+              <TextBlock Text="Used for worker tasks when a provider is at its usage limit." Classes="dim small" TextWrapping="Wrap" />
+              <TextBlock Text="Fallbacks currently apply to worker tasks only." Classes="dim small" TextWrapping="Wrap" IsVisible="{Binding IsCoordinator}" />
+              <ItemsControl ItemsSource="{Binding Fallbacks}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:FallbackRowViewModel">
+                    <Grid ColumnDefinitions="24,*,*,*,Auto" ColumnSpacing="10" Margin="0,2">
+                      <TextBlock Text="{Binding Number, StringFormat='{}{0}.'}" VerticalAlignment="Center" />
+                      <ComboBox Grid.Column="1" ItemsSource="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).ProviderIds}" SelectedItem="{Binding ProviderId}" HorizontalAlignment="Stretch" />
+                      <AutoCompleteBox Grid.Column="2" Text="{Binding Model}" ItemsSource="{Binding ModelOptions}" PlaceholderText="(default model)" MinimumPrefixLength="0" FilterMode="Contains" />
+                      <AutoCompleteBox Grid.Column="3" Text="{Binding Effort}" ItemsSource="{Binding EffortOptions}" PlaceholderText="(default effort)" MinimumPrefixLength="0" FilterMode="None" />
+                      <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="6">
+                        <Button Content="↑" ToolTip.Tip="Move up" Command="{Binding $parent[ItemsControl].((vm:AgentEditorItem)DataContext).MoveFallbackUpCommand}" CommandParameter="{Binding}" />
+                        <Button Content="↓" ToolTip.Tip="Move down" Command="{Binding $parent[ItemsControl].((vm:AgentEditorItem)DataContext).MoveFallbackDownCommand}" CommandParameter="{Binding}" />
+                        <Button Content="✕" ToolTip.Tip="Remove fallback" Command="{Binding $parent[ItemsControl].((vm:AgentEditorItem)DataContext).RemoveFallbackCommand}" CommandParameter="{Binding}" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <Button Content="+ Add fallback" Command="{Binding AddFallbackCommand}" />
               <TextBlock Text="{Binding Validation}" Classes="warning" TextWrapping="Wrap" />
               <TextBlock Text="ROLE PROMPT" Classes="section" />
               <TextBox Text="{Binding Prompt}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="150" MaxHeight="300" FontFamily="{StaticResource MonoFont}" FontSize="12" />
