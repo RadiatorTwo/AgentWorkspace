@@ -139,7 +139,9 @@ public static partial class CodexEventMapper
             .Select(n => limits.TryGetProperty(n, out var w) ? w : default)
             .Where(w => w.ValueKind == JsonValueKind.Object).ToList();
         if (windows.Count == 0) return null;
-        var exhausted = windows.Where(w => w.TryGetProperty("usedPercent", out var u) && u.ValueKind == JsonValueKind.Number && u.GetDouble() >= 100).ToList();
+        // With credits left, requests are still served although a window is used up.
+        var onCredits = limits.TryGetProperty("credits", out var credits) && (True(credits, "hasCredits") || True(credits, "unlimited"));
+        var exhausted = windows.Where(w => !onCredits && w.TryGetProperty("usedPercent", out var u) && u.ValueKind == JsonValueKind.Number && u.GetDouble() >= 100).ToList();
         var resetsAt = exhausted.Select(w => Long(w, "resetsAt")).DefaultIfEmpty().Max();
         return new UsageLimitStatus(Str(limits, "limitId"), exhausted.Count > 0, resetsAt > 0 ? DateTimeOffset.FromUnixTimeSeconds(resetsAt) : null, limits.GetRawText());
     }
@@ -184,6 +186,7 @@ public static partial class CodexEventMapper
     }
 
     internal static string Str(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+    private static bool True(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
     private static long Long(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var l) ? l : 0;
     private static string Obj(params (string, string)[] kv) => JsonSerializer.Serialize(kv.ToDictionary(x => x.Item1, x => x.Item2));
 }

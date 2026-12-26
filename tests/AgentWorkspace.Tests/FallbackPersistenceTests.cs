@@ -1,8 +1,11 @@
 using AgentWorkspace.Core.Abstractions;
 using AgentWorkspace.Core.Domain;
+using AgentWorkspace.Core.Permissions;
 using AgentWorkspace.Core.Tasks;
+using AgentWorkspace.Orchestration;
 using AgentWorkspace.Persistence;
 using AgentWorkspace.Tests.Support;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AgentWorkspace.Tests;
@@ -41,6 +44,75 @@ public class FallbackPersistenceTests
             cmd.ExecuteNonQuery();
         });
         Assert.Empty((await h.Services.GetRequiredService<IAgentStore>().GetAgentAsync("old"))!.Fallbacks);
+    }
+
+    [Theory]
+    [InlineData("null", 0)]
+    [InlineData("not json", 0)]
+    [InlineData("{}", 0)]
+    [InlineData("[null]", 0)]
+    [InlineData("[{\"model\":\"m\"},{\"provider_id\":\"mockw2\",\"model\":null,\"effort\":null}]", 1)]
+    public async Task Broken_stored_fallbacks_read_as_a_usable_list(string stored, int count)
+    {
+        await using var h = await TestHost.StartAsync();
+        await h.Services.GetRequiredService<Database>().WriteAsync((c, tx) =>
+        {
+            using var cmd = c.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE agents SET fallbacks_json=$f WHERE id='dev';";
+            cmd.Parameters.AddWithValue("$f", stored);
+            cmd.ExecuteNonQuery();
+        });
+        var fallbacks = (await h.Services.GetRequiredService<IAgentStore>().GetAgentAsync("dev"))!.Fallbacks;
+        Assert.Equal(count, fallbacks.Count);
+        Assert.All(fallbacks, f => Assert.Equal(new AgentFallback("mockw2"), f));
+    }
+
+    [Theory]
+    [InlineData("null", 0)]
+    [InlineData("[null]", 0)]
+    [InlineData("[{\"model\":\"m\"},{\"provider_id\":\"\"}]", 0)]
+    [InlineData("[null,{\"provider_id\":\"mockw2\",\"model\":null,\"effort\":null}]", 1)]
+    public void Import_normalizes_malformed_fallbacks(string fallbacks, int count)
+    {
+        var agent = new AgentDefinition { Id = "a", Name = "a", ProviderId = "mockw", RoleType = AgentRoleType.Worker, Permissions = PermissionPolicy.Writer };
+        var json = RolesExchange.Export([agent], []).Replace("\"fallbacks\": []", "\"fallbacks\": " + fallbacks);
+        Assert.Contains(fallbacks, json);
+        var imported = RolesExchange.Import(json, ["mockw", "mockw2"], keepIds: false);
+        Assert.Empty(imported.Errors);
+        var list = Assert.Single(imported.Agents).Fallbacks;
+        Assert.Equal(count, list.Count);
+        Assert.All(list, f => Assert.Equal(new AgentFallback("mockw2"), f));
+    }
+
+    [Fact]
+    public async Task Migrating_a_version_1_database_keeps_its_rows()
+    {
+        var path = Path.Combine(TestHost.NewDir("migrate"), "aw.db");
+        using (var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+        {
+            c.Open();
+            Migrations.Apply(c, upTo: 1);
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO projects(id,name,primary_directory,created_at,last_opened_at) VALUES ('p','p','d',1,1);
+                INSERT INTO workflows(id,project_id,coordinator_session_id,team_id,state,budget_json,created_at,updated_at) VALUES ('w','p','s','team','Active','{}',1,1);
+                INSERT INTO agents(id,name,provider_id,role_type,permissions_json) VALUES ('a','a','codex','Worker','{}');
+                INSERT INTO tasks(id,workflow_id,project_id,agent_id,title,instructions,working_directory,state,intent,fingerprint,created_at,updated_at)
+                    VALUES ('t','w','p','a','x','y','d','Failed','Write','f',1,1);
+                INSERT INTO task_attempts(id,task_id,number,state,started_at) VALUES ('att','t',1,'Failed',1);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        await using var db = new Database(path);
+        await db.InitializeAsync();
+        Assert.Empty((await new AgentStore(db).GetAgentAsync("a"))!.Fallbacks);
+        var tasks = new TaskStore(db, new SystemClock());
+        var t = (await tasks.GetTaskAsync("t"))!;
+        Assert.Equal((0, null), (t.LimitRestarts, t.ContinuesTaskId));
+        var attempt = Assert.Single(await tasks.ListAttemptsAsync("t"));
+        Assert.False(attempt.LimitCut);
+        Assert.Empty(attempt.ObservedChangedFiles);
     }
 
     [Fact]

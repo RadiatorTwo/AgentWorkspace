@@ -62,7 +62,11 @@ public sealed class CodexRpc : IAsyncDisposable
                             if (idEl.ValueKind == JsonValueKind.Number && _pending.TryRemove(idEl.GetInt64(), out var tcs))
                             {
                                 if (root.TryGetProperty("error", out var err))
-                                    tcs.TrySetException(new ProviderException(ProviderErrorKind.Protocol, "Codex: " + (err.TryGetProperty("message", out var em) ? em.GetString() : err.GetRawText())));
+                                {
+                                    var message = err.TryGetProperty("message", out var em) ? em.GetString() ?? "" : err.GetRawText();
+                                    var kind = CodexEventMapper.ClassifyError("", message) == ProviderErrorKind.UsageLimit ? ProviderErrorKind.UsageLimit : ProviderErrorKind.Protocol;
+                                    tcs.TrySetException(new ProviderException(kind, "Codex: " + message));
+                                }
                                 else tcs.TrySetResult(root.TryGetProperty("result", out var res) ? res.Clone() : default);
                             }
                         }

@@ -76,11 +76,11 @@ internal static class Migrations
         """,
     ];
 
-    public static void Apply(SqliteConnection c)
+    public static void Apply(SqliteConnection c, int upTo = int.MaxValue)
     {
         c.Exec(null, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);");
         var current = Convert.ToInt32(c.Scalar(null, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;") ?? 0);
-        for (var v = current; v < Scripts.Length; v++)
+        for (var v = current; v < Math.Min(upTo, Scripts.Length); v++)
         {
             using var tx = c.BeginTransaction();
             c.Exec(tx, Scripts[v]);

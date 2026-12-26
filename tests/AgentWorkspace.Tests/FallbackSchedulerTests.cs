@@ -12,6 +12,7 @@ using AgentWorkspace.Orchestration;
 using AgentWorkspace.Persistence;
 using AgentWorkspace.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using static AgentWorkspace.Tests.SchedulerTests;
 
 namespace AgentWorkspace.Tests;
@@ -883,6 +884,68 @@ public class FallbackSchedulerTests
             yield return new FileOperationObserved("cut.txt", "edit");
             await foreach (var e in LimitCut()) yield return e;
         }
+    }
+
+    /// <summary>A write task whose first attempt a limit cut off after it changed a file, and whose second one was running when the application exited.</summary>
+    private static async Task<TestHost> StartWithCrashedRestartAsync()
+    {
+        var h = await TestHost.StartAsync();
+        var (_, wf, _) = await h.OpenCoordinatorAsync();
+        var now = DateTimeOffset.UtcNow;
+        await h.Tasks.CreateTaskAsync(new TaskRecord { Id = "t1", WorkflowId = wf.Id, ProjectId = "proj", AgentId = "dev", Title = "x", Instructions = "y", WorkingDirectory = h.Root, Fingerprint = "f", Intent = AccessIntent.Write, State = TaskState.Running, LimitRestarts = 1, CreatedAt = now, UpdatedAt = now });
+        var cut = await h.Tasks.CreateAttemptAsync("t1");
+        await h.Tasks.UpdateAttemptAsync(cut with { State = AttemptState.Failed, LimitCut = true, ObservedChangedFiles = ["cut.txt"], FinishedAt = now });
+        await h.Tasks.CreateAttemptAsync("t1");
+        Assert.Equal(1, await h.Scheduler.RecoverAsync());
+        return h;
+    }
+
+    [Fact]
+    public async Task Recovery_reports_the_files_of_cut_off_attempts()
+    {
+        await using var h = await StartWithCrashedRestartAsync();
+        var result = (await h.Tasks.GetLatestResultAsync("t1"))!;
+        Assert.Equal("interrupted", result.Status);
+        Assert.Equal(["cut.txt"], result.ObservedChangedFiles);
+    }
+
+    [Fact]
+    public async Task Marking_a_recovered_task_completed_reports_the_files_of_cut_off_attempts()
+    {
+        await using var h = await StartWithCrashedRestartAsync();
+        await h.Scheduler.ResolveInterruptedAsync("t1", RecoveryDecision.MarkCompleted);
+        var result = (await h.Tasks.GetLatestResultAsync("t1"))!;
+        Assert.Equal("completed", result.Status);
+        Assert.Equal(["cut.txt"], result.ObservedChangedFiles);
+    }
+
+    private sealed class CollectingLogs : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<string> Lines { get; } = new();
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (IsEnabled(logLevel)) Lines.Enqueue(formatter(state, exception));
+        }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task Skipped_entries_are_logged_only_when_they_change()
+    {
+        var logs = new CollectingLogs();
+        await using var h = await TestHost.StartAsync(services: s => s.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning).AddProvider(logs)));
+        h.Worker2.Unenforceable.Add(Unenforceable);
+        foreach (var agent in new[] { "dev", "dev2" }) await SetAgentAsync(h, h.Agent(agent) with { Fallbacks = [new("mockw2")] });
+        Block(h, "mockw", TimeSpan.FromHours(1));
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var a = await DelegateAsync(h, token, "dev", "A");
+        await WaitReasonAsync(h, a);
+        // The pass that gives B its reason has handled A, which is older, again.
+        await WaitReasonAsync(h, await DelegateAsync(h, token, "dev2", "B"));
+        Assert.Single(logs.Lines, l => l.Contains(a) && l.Contains("skipped"));
     }
 
     // ---------------------------------------------------------------- follow-up tasks

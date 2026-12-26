@@ -105,7 +105,7 @@ fall back, but their limit events block the provider for worker dispatch.
   up after 5 restarts (the task fails), and a timeout after a limit error, raise an error.
 * Follow-ups: only tasks created by `send_agent_message` prefer the provider of their session, as long as it is usable, even if it has left the
   agent's chain since, but never if it cannot enforce the agent's permissions. Retrying such a task keeps the preference; other tasks use normal
-  selection. A follow-up that does not run in the source task's own session gets the source task's instructions and latest result in its prompt.
+  selection. An automatic restart after a limit cut also uses normal selection, because it starts a fresh session. A follow-up that does not run in the source task's own session gets the source task's instructions and latest result in its prompt.
   Limitation: a follow-up of a follow-up on a fresh session gets only the context of its direct source, not of the tasks before it.
 
 The task monitor shows when a task runs on a provider other than the agent's primary one and marks cut-off attempts; the provider settings show
@@ -120,7 +120,8 @@ the first provider acknowledgement. A crash in between leaves `Delivering`; on r
 `redelivery: true`, so the coordinator neither loses a result nor acts twice unknowingly.
 
 **Recovery** (on startup): tasks that were running become `Interrupted` with a reason; interrupted read-only tasks may be retried, interrupted
-write tasks are never rerun automatically (the only automatic rerun of a write task is the usage limit restart above; the user chooses: rerun, mark failed, or mark completed after inspecting the tree). Nothing is
+write tasks are never rerun automatically (the user chooses: rerun, mark failed, or mark completed after inspecting the tree). The only automatic
+rerun of a write task is the usage limit restart above. Nothing is
 reverted automatically. Orphaned provider processes are terminated only if PID **and** start time match the stored identity. Pending approvals
 of dead sessions are marked stale and are never replayed.
 

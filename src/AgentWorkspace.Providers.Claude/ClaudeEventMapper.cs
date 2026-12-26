@@ -15,7 +15,7 @@ public sealed class ClaudeMapperState
     /// </summary>
     public Dictionary<string, List<string>> OpenTextStreams { get; } = new();
     public bool InterruptRequested { get; set; }
-    /// <summary>The last "rate_limit_event" said the usage limit is reached.</summary>
+    /// <summary>The last "rate_limit_event" said the usage limit is reached; a successful result ends that.</summary>
     public bool UsageLimitRejected { get; set; }
     public string? SessionId { get; set; }
 }
@@ -104,7 +104,9 @@ public static class ClaudeEventMapper
             case "rate_limit_event":
                 if (m.TryGetProperty("rate_limit_info", out var limit) && limit.ValueKind == JsonValueKind.Object)
                 {
-                    s.UsageLimitRejected = Str(limit, "status") == "rejected";
+                    // Requests are still served while they run on paid extra usage.
+                    var onOverage = limit.TryGetProperty("isUsingOverage", out var uo) && uo.ValueKind == JsonValueKind.True && Str(limit, "overageStatus") is "allowed" or "allowed_warning";
+                    s.UsageLimitRejected = Str(limit, "status") == "rejected" && !onOverage;
                     DateTimeOffset? resetsAt = s.UsageLimitRejected && Long(limit, "resetsAt") is > 0 and var epoch ? DateTimeOffset.FromUnixTimeSeconds(epoch) : null;
                     yield return new UsageLimitStatus(Str(limit, "rateLimitType"), s.UsageLimitRejected, resetsAt, limit.GetRawText());
                 }
@@ -119,7 +121,9 @@ public static class ClaudeEventMapper
                     var isError = m.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
                     var resultText = Str(m, "result");
                     var terminal = Str(m, "terminal_reason");
-                    if (subtype == "success" && !isError)
+                    var succeeded = subtype == "success" && !isError;
+                    if (succeeded) s.UsageLimitRejected = false;
+                    if (succeeded)
                         yield return new TurnCompleted(TurnOutcome.Completed, resultText.Length > 0 ? resultText : s.LastAssistantText, null);
                     else if (s.InterruptRequested || terminal.StartsWith("aborted", StringComparison.Ordinal))
                         yield return new TurnCompleted(TurnOutcome.Interrupted, s.LastAssistantText, "Interrupted.");

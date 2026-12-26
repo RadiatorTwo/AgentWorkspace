@@ -44,6 +44,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     private const string PausedKey = "scheduler.paused";
     private readonly ConcurrentDictionary<string, Running> _running = new();
     private readonly ConcurrentDictionary<string, QueueWait> _waits = new();
+    /// <summary>The skipped provider entries last logged per queued task. Used by the dispatch loop only.</summary>
+    private readonly Dictionary<string, string> _loggedSkips = [];
     private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly CancellationTokenSource _stop = new();
     private Task? _loop;
@@ -104,6 +106,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         }
         var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
         var waits = new Dictionary<string, QueueWait>();
+        foreach (var id in _loggedSkips.Keys.Except(queued.Select(t => t.Id)).ToList()) _loggedSkips.Remove(id);
         try { await DispatchQueuedAsync(queued, waits).ConfigureAwait(false); }
         finally { await PublishWaitsAsync(queued, waits).ConfigureAwait(false); }
     }
@@ -149,8 +152,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             }
             var session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
             var choice = FallbackSelector.Choose(agent, session, preferSessionProvider: t.ContinuesTaskId != null, providers, limits);
-            foreach (var (providerId, problem) in choice.Skipped)
-                logger.LogWarning("Task {Task}: skipped provider {Provider} of agent {Agent}: {Problem}", t.Id, providerId, agent.Id, problem);
+            LogSkipped(t.Id, agent.Id, string.Join("; ", choice.Skipped.Select(x => $"{x.ProviderId}: {x.Problem}")));
             if (choice.Entry is not { } chosen)
             {
                 if (choice.Blocked.Count > 0)
@@ -202,6 +204,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             }
             await DispatchAsync(t, agent, choice.ReusesSession ? session : null, project, roots).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>A dispatch pass runs often, so the skipped entries of a task are logged only when they change.</summary>
+    private void LogSkipped(string taskId, string agentId, string skipped)
+    {
+        if (skipped.Length == 0) { _loggedSkips.Remove(taskId); return; }
+        if (_loggedSkips.GetValueOrDefault(taskId) == skipped) return;
+        _loggedSkips[taskId] = skipped;
+        logger.LogWarning("Task {Task}: skipped providers of agent {Agent}: {Skipped}", taskId, agentId, skipped);
     }
 
     private static bool RootsOverlap(IReadOnlyList<string> a, IReadOnlyList<string> b) => a.Any(x => b.Any(y => PathCanonicalizer.Overlaps(x, y)));
@@ -429,8 +440,9 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     }
 
     /// <summary>Files changed by attempts that a usage limit cut off; those attempts have no result of their own.</summary>
-    private async Task<IEnumerable<string>> FilesOfCutAttemptsAsync(string taskId) =>
-        (await store.ListAttemptsAsync(taskId).ConfigureAwait(false)).Where(a => a.LimitCut).SelectMany(a => a.ObservedChangedFiles);
+    private async Task<IReadOnlyList<string>> FilesOfCutAttemptsAsync(string taskId) =>
+        (await store.ListAttemptsAsync(taskId).ConfigureAwait(false)).Where(a => a.LimitCut).SelectMany(a => a.ObservedChangedFiles)
+            .Distinct(PathCanonicalizer.Comparer).Order(StringComparer.Ordinal).ToList();
 
     private void RaiseFinished(TaskRecord t)
     {
@@ -497,7 +509,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = reason, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
         await store.SaveResultAsync(new TaskResult
         {
-            TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, ObservedChangedFiles = (await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false)).Distinct(PathCanonicalizer.Comparer).Order(StringComparer.Ordinal).ToList(),
+            TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false),
             Limitations = n.LimitRestarts > 0 ? "This attempt did not run; an earlier one was cut off by a usage limit." : "The task did not run.", CreatedAt = clock.UtcNow,
         }, t.WorkflowId).ConfigureAwait(false);
         n = n with { AttemptCount = attempt.Number };
@@ -548,7 +560,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         var n = await store.TransitionAsync(t.Id, state, note).ConfigureAwait(false);
         var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Completed ? AttemptState.Completed : state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = note, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
-        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = state.ToString().ToLowerInvariant(), Summary = "User recovery decision: " + note, Limitations = "No worker output for this decision; verify the workspace state independently.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = state.ToString().ToLowerInvariant(), Summary = "User recovery decision: " + note, ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false), Limitations = "No worker output for this decision; verify the workspace state independently.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
         events.RaiseTaskChanged(n);
         if (state == TaskState.Cancelled) await CancelDependentsAsync(n).ConfigureAwait(false);
         RaiseFinished(n);
@@ -603,7 +615,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var n = await store.TransitionAsync(t.Id, TaskState.Interrupted, reason).ConfigureAwait(false);
             var last = (await store.ListAttemptsAsync(t.Id).ConfigureAwait(false)).LastOrDefault();
             if (last != null)
-                await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = last.Id, Status = "interrupted", Summary = reason, Limitations = "No worker report exists for this attempt.", ProviderSessionId = last.ProviderSessionId, CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+                await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = last.Id, Status = "interrupted", Summary = reason, Limitations = "No worker report exists for this attempt.", ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false), ProviderSessionId = last.ProviderSessionId, CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
             events.RaiseTaskChanged(n);
             count++;
         }

@@ -230,6 +230,39 @@ public class ClaudeAdapterTests
     }
 
     [Theory]
+    [InlineData("allowed", true, false)]
+    [InlineData("allowed_warning", true, false)]
+    [InlineData("rejected", true, true)]
+    [InlineData("allowed", false, true)]
+    public void Claude_rejected_status_counts_only_without_usable_overage(string overageStatus, bool usingOverage, bool reached)
+    {
+        var line = RateLimitLine("rejected")
+            .Replace("\"overageStatus\":\"rejected\"", $"\"overageStatus\":\"{overageStatus}\"")
+            .Replace("\"isUsingOverage\":false", $"\"isUsingOverage\":{(usingOverage ? "true" : "false")}");
+        var ev = MapLines(line, ErrorResult("API Error"));
+        var status = Assert.Single(ev.OfType<UsageLimitStatus>());
+        Assert.Equal(reached, status.Reached);
+        Assert.Equal(reached, status.ResetsAt != null);
+        Assert.Equal(reached ? ProviderErrorKind.UsageLimit : ProviderErrorKind.Other, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    private static string ErrorResult(string text) => $"{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"{text}\"}}";
+
+    [Fact]
+    public void Claude_successful_result_clears_the_rejected_status()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}", ErrorResult("Please run /login"));
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Fact]
+    public void Claude_allowed_status_clears_the_rejected_status()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), RateLimitLine("allowed"), ErrorResult("API Error"));
+        Assert.Equal(ProviderErrorKind.Other, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Theory]
     [InlineData("Claude AI usage limit reached|1798308600", true)]
     [InlineData("You've hit your session limit · resets 3pm", true)]
     [InlineData("API Error: 429 rate limit exceeded", false)]
@@ -470,6 +503,64 @@ public class CodexAdapterTests
         Assert.Equal("codex", status.Scope);
         Assert.True(status.Reached);
         Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1798320846), status.ResetsAt);
+    }
+
+    [Theory]
+    [InlineData("\"hasCredits\":true", "\"unlimited\":false")]
+    [InlineData("\"hasCredits\":false", "\"unlimited\":true")]
+    public void Codex_exhausted_window_with_credits_is_not_reached(string hasCredits, string unlimited)
+    {
+        var retryAt = DateTime.Now.AddHours(1).ToString("h:mm tt", CultureInfo.InvariantCulture);
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Select(l => l
+            .Replace("\"hasCredits\":false", hasCredits).Replace("\"unlimited\":false", unlimited).Replace("10:34 PM", retryAt)).ToArray());
+        var statuses = ev.OfType<UsageLimitStatus>().ToList();
+        Assert.Equal((false, null), (statuses[0].Reached, statuses[0].ResetsAt));
+        // A later real limit error still counts, with the time from its message.
+        Assert.Equal(("", true), (statuses[1].Scope, statuses[1].Reached));
+        Assert.NotNull(statuses[1].ResetsAt);
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Fact]
+    public void Codex_exhausted_window_without_credits_field_is_reached()
+    {
+        var line = JsonNode.Parse(Notifications("codex_usage_limit.jsonl")[0])!;
+        Assert.True(line["params"]!["rateLimits"]!.AsObject().Remove("credits"));
+        Assert.True(Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines([line.ToJsonString()]))).Reached);
+    }
+
+    /// <summary>A server that answers one method with an RPC error.</summary>
+    private static FakeTransport ServerFailing(string failing, string message)
+    {
+        var t = Server();
+        var answer = t.OnWrite!;
+        t.OnWrite = (line, tr) =>
+        {
+            var m = JsonNode.Parse(line)!;
+            if (m["method"]?.GetValue<string>() != failing) { answer(line, tr); return; }
+            tr.Out(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = m["id"]!.GetValue<long>(), error = new { code = -32000, message } }));
+        };
+        return t;
+    }
+
+    private static string LimitMessage => Notifications("codex_usage_limit.jsonl")
+        .Select(l => JsonNode.Parse(l)!["params"]!["error"]?["message"]?.GetValue<string>()).First(m => m != null)!;
+
+    [Theory]
+    [InlineData(true, ProviderErrorKind.UsageLimit)]
+    [InlineData(false, ProviderErrorKind.Protocol)]
+    public async Task Codex_rpc_error_is_a_usage_limit_only_with_the_limit_message(bool limit, ProviderErrorKind kind)
+    {
+        var message = limit ? LimitMessage : "internal error";
+        await using var rpc = new CodexRpc(ServerFailing("turn/start", message));
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => rpc.RequestAsync("turn/start", new JsonObject(), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal(kind, ex.Kind);
+
+        await using var s = await CodexSession.CreateAsync(new CodexRpc(ServerFailing("turn/start", message)), Opts(), new SecretRedactor(), disableUserMcpServers: false, default);
+        Assert.Equal(kind, Assert.Single((await RunAsync(s)).OfType<ProviderError>()).Kind);
+
+        var start = await Assert.ThrowsAsync<ProviderException>(() => CodexSession.CreateAsync(new CodexRpc(ServerFailing("thread/start", message)), Opts(), new SecretRedactor(), disableUserMcpServers: false, default));
+        Assert.Equal(kind, start.Kind);
     }
 
     [Fact]

@@ -550,10 +550,10 @@ public class DesktopTests(HeadlessFixture ui)
     });
 
     /// <summary>A project with a coordinator session (claude) and a worker agent on codex with the extra provider mockw2 as fallback.</summary>
-    private static async Task<Func<string, Task<TaskItemViewModel>>> StartFallbackTeamAsync(Shell shell)
+    private static async Task<Func<string, Task<TaskItemViewModel>>> StartFallbackTeamAsync(Shell shell, bool fallback = true)
     {
         var dev = (await shell.S.Agents.ListAgentsAsync()).First(a => a.ProviderId == "codex" && a.RoleType == AgentRoleType.Worker);
-        await shell.S.Agents.UpsertAgentAsync(dev with { Model = "", Effort = "", Fallbacks = [new("mockw2")] });
+        await shell.S.Agents.UpsertAgentAsync(dev with { Model = "", Effort = "", Fallbacks = fallback ? [new("mockw2")] : [] });
         await shell.Vm.OnRolesChangedAsync();
         var project = (await shell.Vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-provider")))!;
         await HeadlessFixture.Until(() => shell.Vm.SelectedProject?.Id == project.Id && shell.Vm.TeamAgents.Count == 6, what: "project selection");
@@ -600,6 +600,29 @@ public class DesktopTests(HeadlessFixture ui)
         await HeadlessFixture.Until(() => shell.Vm.Tasks.Items.Count == 2 && !shell.Vm.Tasks.Items.Contains(onFallback), what: "reload");
         Assert.EndsWith(" · on mockw2", shell.Vm.Tasks.Items.First(i => i.Title == "B").Meta);
         Assert.DoesNotContain(" on ", shell.Vm.Tasks.Items.First(i => i.Title == "A").Meta);
+    });
+
+    [Fact]
+    public Task Saving_a_fallback_starts_a_task_that_waits_for_its_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("mockw2"));
+        var run = await StartFallbackTeamAsync(shell, fallback: false);
+        Block(shell, "codex", true, DateTimeOffset.UtcNow.AddHours(1));
+        var finished = run("A");
+        var scheduler = shell.Sp.GetRequiredService<AgentWorkspace.Orchestration.TaskScheduler>();
+        await HeadlessFixture.Until(() => shell.Vm.Tasks.Items.Any(i => i.Title == "A" && scheduler.WaitReason(i.Id) != null) && !shell.Vm.SelectedChat!.IsBusy, what: "waiting task");
+        var taskId = shell.Vm.Tasks.Items.First(i => i.Title == "A").Id;
+        var dev = (await shell.Sp.GetRequiredService<ITaskStore>().GetTaskAsync(taskId))!.AgentId;
+
+        using var settings = new SettingsViewModel(shell.S, shell.Vm);
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Any(a => a.Id == dev) && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
+        var agent = settings.SelectedAgent = settings.Agents.First(a => a.Id == dev);
+        agent.AddFallbackCommand.Execute(null);
+        agent.Fallbacks[0].ProviderId = "mockw2";
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+
+        Assert.EndsWith(" · on mockw2", (await finished).Meta);
     });
 
     [Fact]

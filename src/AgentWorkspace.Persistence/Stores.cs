@@ -58,8 +58,14 @@ public sealed class AgentStore(Database db) : IAgentStore
         Id = r.S("id"), Name = r.S("name"), ProviderId = r.S("provider_id"), Model = r.S("model"), Effort = r.S("effort"), ModelPreference = r.S("model_preference"),
         RoleType = r.En<AgentRoleType>("role_type"), Prompt = r.S("prompt"), Permissions = Json.From<PermissionPolicy>(r.S("permissions_json")),
         MaxConcurrency = r.I("max_concurrency"), ProjectId = r.Str("project_id"), TemplateId = r.Str("template_id"),
-        Fallbacks = Json.From<List<AgentFallback>>(r.S("fallbacks_json")),
+        Fallbacks = ReadFallbacks(r.S("fallbacks_json")),
     };
+
+    private static IReadOnlyList<AgentFallback> ReadFallbacks(string json)
+    {
+        try { return AgentFallback.Normalize(Json.From<List<AgentFallback?>>(json)); }
+        catch (JsonException) { return []; }
+    }
 
     public Task<IReadOnlyList<AgentDefinition>> ListAgentsAsync() => db.ReadAsync<IReadOnlyList<AgentDefinition>>(c => c.Query(null, "SELECT * FROM agents ORDER BY rowid;", Map));
     public Task<AgentDefinition?> GetAgentAsync(string id) => db.ReadAsync(c => c.Query(null, "SELECT * FROM agents WHERE id=$id;", Map, ("$id", id)).FirstOrDefault());

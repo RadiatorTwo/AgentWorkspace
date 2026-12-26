@@ -79,11 +79,14 @@ With `Commands = Deny` or `Ask` they are enforced or visible to the user. Unknow
 
 ### Usage limit (Claude)
 
-* Data read: the `rate_limit_info` object of `rate_limit_event` (`status`, `rateLimitType`, `resetsAt`). Each `rateLimitType` is tracked
-  on its own. Other fields of the event are not used.
+* Data read: the `rate_limit_info` object of `rate_limit_event` (`status`, `rateLimitType`, `resetsAt`, `overageStatus`, `isUsingOverage`).
+  Each `rateLimitType` is tracked on its own. Other fields of the event are not used.
 * Reached: `status` is `rejected`. Any other status means not reached.
+* Extra usage: a `rejected` event is not "reached" while `isUsingOverage` is true and `overageStatus` is `allowed` or `allowed_warning`,
+  because requests are still served. **NOT VERIFIED:** nothing was recorded of a provider serving requests on extra usage at 100 %.
 * Reset time: `resetsAt` (Unix seconds) of a `rejected` event.
-* Errors: after a `rejected` status, an error `result` is classified as a usage limit whatever its text says. Without it, the texts
+* Errors: while the most recent `rate_limit_event` was `rejected`, an error `result` is classified as a usage limit whatever its text
+  says; a successful `result` clears this. Without it, the texts
   "usage limit reached" and "hit your … limit" classify an error as a usage limit. The same texts are looked for in the last lines of
   standard error when the process exits during a turn.
 * Verified: `rate_limit_event` with `status: "allowed"` was recorded (`tests/fixtures`).
@@ -129,8 +132,12 @@ This was verified to be effective. It can be turned off in Settings → Provider
 * Data read: `account/rateLimits/updated` → `rateLimits` (`limitId`, and `usedPercent` and `resetsAt` of the `primary` and `secondary`
   windows). Each `limitId` is tracked on its own. A bucket whose two windows are both null carries no information and is ignored.
 * Reached: a window has `usedPercent` >= 100. `rateLimitReachedType` is ignored; it stays null at the limit.
+* Credits: if `credits.hasCredits` or `credits.unlimited` is true, a used-up window does not count, neither as "reached" nor as seen for the
+  reset time from the message (below), because requests are still served. **NOT VERIFIED:** nothing was recorded of a provider serving
+  requests on credits at 100 %.
 * Reset time: the latest `resetsAt` among the exhausted windows.
 * Errors: an error is a usage limit if `codexErrorInfo` contains `usageLimit` (any casing) or the message contains "hit your usage limit".
+  An RPC error (for example on `thread/start` or `turn/start`) is classified by its message alone; any other one is a protocol error.
   An `error` with `willRetry: true` is never one. The same rules apply to the close message when the process exits during a turn.
 * Reset time from the message: only if the session saw no exhausted window, the local time in "try again at h:mm AM/PM" is used, as its
   next occurrence. A time that passed at most 5 minutes ago is treated as unknown, not as tomorrow.
@@ -142,8 +149,7 @@ notifications (window data before the error), `rateLimitReachedType` staying nul
 
 * The `codexErrorInfo` value of the limit error.
 * The message form for the weekly window.
-* Whether Codex can reject `thread/start` or `turn/start` itself because of the limit. RPC errors are reported as protocol errors, so in
-  that case the task would fail as for any other protocol error and would not be restarted.
+* Whether Codex ever rejects `thread/start` or `turn/start` itself because of the limit, and with this message.
 
 In `tests/fixtures/codex_usage_limit.jsonl` the two `rateLimits` lines are real captures. The `error` and `turn/completed` lines are
 constructed around the real message text.
@@ -154,8 +160,9 @@ constructed around the real message text.
 * Codex read access outside the project directories is not restricted.
 * Git commit/push gating is pattern based (see above).
 * Windows Job Objects are not used. Orphan cleanup relies on killing the owned process tree and, after a crash, on PID + process start time.
-* A usage limit (see "Usage limit" per adapter) blocks the provider and restarts the worker task it cut off, on a fallback or after the reset
-  ([ARCHITECTURE.md](ARCHITECTURE.md)). Other provider rate limits are surfaced as provider errors; there is no automatic backoff or retry for them.
+* A usage limit (see "Usage limit" per adapter) blocks the provider and restarts the worker task it cut off, on a fallback or after the reset,
+  at most 5 times per task; a cancel, interrupt or timeout prevents the restart. With no known reset time the wait is the 15-minute
+  cooldown ([ARCHITECTURE.md](ARCHITECTURE.md)). Other provider rate limits are surfaced as provider errors; there is no automatic backoff or retry for them.
 * Linux: the code has no Windows-only paths (executable resolution, process handling and path canonicalisation are platform neutral), but
   nothing was executed on Linux. **NOT VERIFIED.**
 
