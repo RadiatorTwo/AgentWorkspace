@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+    <PackageReference Include="Avalonia.Headless" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Skia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.HarfBuzz" Version="12.2.2" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\AgentWorkspace.Core\AgentWorkspace.Core.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Infrastructure\AgentWorkspace.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Persistence\AgentWorkspace.Persistence.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Mcp\AgentWorkspace.Mcp.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Orchestration\AgentWorkspace.Orchestration.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Providers.Claude\AgentWorkspace.Providers.Claude.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Providers.Codex\AgentWorkspace.Providers.Codex.csproj" />
+    <ProjectReference Include="..\..\src\AgentWorkspace.Desktop\AgentWorkspace.Desktop.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\fixtures\**\*" LinkBase="fixtures" CopyToOutputDirectory="PreserveNewest" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

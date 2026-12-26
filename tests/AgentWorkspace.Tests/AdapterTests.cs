@@ -1,0 +1,362 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentWorkspace.Core.Permissions;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Infrastructure;
+using AgentWorkspace.Providers.Claude;
+using AgentWorkspace.Providers.Codex;
+using AgentWorkspace.Tests.Support;
+
+namespace AgentWorkspace.Tests;
+
+/// <summary>Adapter tests against RECORDED protocol fixtures and scripted transports (mock; real CLI tests live in IntegrationTests).</summary>
+public class ClaudeAdapterTests
+{
+    private static readonly string Dir = TestHost.NewDir("claude-fake");
+    private static SessionOptions Opts(PermissionPolicy? p = null, TimeSpan? idle = null) => new() { LocalSessionId = "s", WorkingDirectory = Dir, Permissions = p ?? PermissionPolicy.ReadOnly, IdleTimeout = idle };
+
+    private static (ClaudeSession, FakeTransport) Session(SessionOptions o, Action<string, FakeTransport>? onUser = null)
+    {
+        var t = new FakeTransport();
+        t.OnWrite = (line, tr) => { if (line.Contains("\"type\":\"user\"")) onUser?.Invoke(line, tr); };
+        return (new ClaudeSession(t, o, "sid", new SecretRedactor()), t);
+    }
+
+    private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, string prompt = "hi", Func<AgentEvent, Task>? on = null, CancellationToken ct = default)
+    {
+        var list = new List<AgentEvent>();
+        await foreach (var e in s.RunTurnAsync(prompt, ct)) { list.Add(e); if (on != null) await on(e); }
+        return list;
+    }
+
+    [Fact]
+    public async Task Recorded_chat_maps_to_normalized_events()
+    {
+        var (s, _) = Session(Opts(), (_, t) => { foreach (var l in FakeTransport.Fixture("claude_chat.jsonl")) t.Out(l); });
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        Assert.IsType<TurnStarted>(ev[0]);
+        Assert.Equal("claude-haiku-5-5", ev.OfType<SessionStarted>().Single().Model);
+        Assert.Equal("pong", string.Concat(ev.OfType<TextDelta>().Select(d => d.Text)));
+        Assert.Equal("pong", ev.OfType<MessageCompleted>().Single().Text);
+        var usage = ev.OfType<UsageReported>().Single();
+        Assert.Equal(4, usage.OutputTokens);
+        Assert.NotNull(usage.CostUsd);
+        var done = Assert.IsType<TurnCompleted>(ev[^1]);
+        Assert.Equal(TurnOutcome.Completed, done.Outcome);
+        Assert.Equal("pong", done.FinalText);
+        Assert.DoesNotContain(ev, e => e is ReasoningSummary); // nothing is inferred when the provider sends none
+        Assert.Equal(s.ProviderSessionId, ev.OfType<SessionStarted>().Single().ProviderSessionId);
+    }
+
+    [Fact]
+    public async Task Recorded_mcp_tool_call_maps_to_tool_events()
+    {
+        var (s, _) = Session(Opts(), (_, t) => { foreach (var l in FakeTransport.Fixture("claude_mcp_tool.jsonl")) t.Out(l); });
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        var call = ev.OfType<ToolCallStarted>().Single();
+        Assert.Equal("mcp__orchestrator__delegate_task", call.ToolName);
+        var result = ev.OfType<ToolCallCompleted>().Single();
+        Assert.Equal(call.CallId, result.CallId);
+        Assert.False(result.IsError);
+        Assert.Contains("T-1", result.Output);
+    }
+
+    [Fact]
+    public async Task Malformed_output_is_kept_as_diagnostics_and_does_not_break_the_turn()
+    {
+        var (s, _) = Session(Opts(), (_, t) =>
+        {
+            t.Out("this is not json"); t.Out("{\"type\":"); t.Out("[1,2,3]"); t.Out("{\"type\":\"assistant\",\"message\":{\"content\":\"oops-not-an-array\"}}");
+            t.Err("warning: something sk-ant-REDACTME1234567890abcdef");
+            t.Out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"fine\"}");
+        });
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        Assert.Equal(3, ev.OfType<RawDiagnostic>().Count(d => d.Stream == "malformed"));
+        var err = ev.OfType<RawDiagnostic>().Single(d => d.Stream == "stderr");
+        Assert.DoesNotContain("sk-ant-REDACTME", err.Line);
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Process_exit_during_a_turn_is_reported_as_a_visible_failure()
+    {
+        var (s, _) = Session(Opts(), (_, t) => { t.Err("fatal: out of memory"); t.Exit(137); });
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        var error = ev.OfType<ProviderError>().Single();
+        Assert.Equal(ProviderErrorKind.ProcessExited, error.Kind);
+        Assert.Contains("137", error.Message); Assert.Contains("out of memory", error.Message);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        // The dead session reports the failure again instead of hanging.
+        var again = await RunAsync(s);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(again[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Authentication_failure_is_classified()
+    {
+        var (s, _) = Session(Opts(), (_, t) => t.Out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}"));
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, ev.OfType<ProviderError>().Single().Kind);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Silent_provider_hits_the_idle_timeout_and_the_owned_process_is_terminated()
+    {
+        var (s, t) = Session(Opts(idle: TimeSpan.FromMilliseconds(250)));
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        Assert.Equal(ProviderErrorKind.Timeout, ev.OfType<ProviderError>().First().Kind);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        Assert.True(t.Killed);
+    }
+
+    [Fact]
+    public async Task Cancellation_sends_a_graceful_interrupt()
+    {
+        var (s, t) = Session(Opts());
+        t.OnWrite = (line, tr) =>
+        {
+            if (line.Contains("\"subtype\":\"interrupt\"")) tr.Out("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"terminal_reason\":\"aborted_streaming\",\"result\":\"\"}");
+        };
+        await using var _s = s;
+        using var cts = new CancellationTokenSource(150);
+        var ev = await RunAsync(s, ct: cts.Token);
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        Assert.False(t.Killed);   // graceful path, no process termination needed
+        Assert.DoesNotContain(ev, e => e is ProviderError);
+    }
+
+    private static string CanUse(string id, string tool, string inputJson) => $"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{{\"subtype\":\"can_use_tool\",\"tool_name\":\"{tool}\",\"input\":{inputJson}}}}}";
+    private const string Done = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}";
+    private static JsonElement Response(FakeTransport t, string id) { lock (t.Written) return JsonDocument.Parse(t.Written.Single(w => w.Contains("control_response") && w.Contains(id))).RootElement.GetProperty("response").GetProperty("response"); }
+
+    [Fact]
+    public async Task Denied_policy_is_answered_with_deny_and_never_reaches_the_user()
+    {
+        var file = JsonSerializer.Serialize(Path.Combine(Dir, "a.txt"));
+        var (s, t) = Session(Opts(PermissionPolicy.ReadOnly), (_, tr) => { tr.Out(CanUse("r1", "Write", $"{{\"file_path\":{file},\"content\":\"x\"}}")); tr.Out(CanUse("r2", "Bash", "{\"command\":\"rm -rf /\"}")); tr.Out(Done); });
+        await using var _s = s;
+        var ev = await RunAsync(s);
+        Assert.DoesNotContain(ev, e => e is ApprovalRequested);
+        Assert.Equal(2, ev.OfType<ApprovalAutoResolved>().Count(a => a.Decision == ApprovalDecision.Deny));
+        Assert.Equal("deny", Response(t, "r1").GetProperty("behavior").GetString());
+        Assert.Equal("deny", Response(t, "r2").GetProperty("behavior").GetString());
+        lock (t.Written) Assert.DoesNotContain(t.Written, w => w.Contains("\"behavior\":\"allow\""));
+    }
+
+    [Fact]
+    public async Task Ask_policy_waits_for_the_user_and_a_denial_is_delivered()
+    {
+        var file = JsonSerializer.Serialize(Path.Combine(Dir, "a.txt"));
+        var (s, t) = Session(Opts(PermissionPolicy.ReadOnly with { Write = PermissionLevel.Ask }), (_, tr) => tr.Out(CanUse("r1", "Write", $"{{\"file_path\":{file},\"content\":\"x\"}}")));
+        await using var _s = s;
+        var ev = await RunAsync(s, on: async e =>
+        {
+            if (e is not ApprovalRequested a) return;
+            Assert.Equal(PermissionCategory.Write, a.Category);
+            lock (t.Written) Assert.DoesNotContain(t.Written, w => w.Contains("control_response") && w.Contains("r1")); // nothing decided yet
+            Assert.True(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny));
+            Assert.False(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Allow));                  // cannot be answered twice
+            t.Out(Done);
+        });
+        Assert.Equal("deny", Response(t, "r1").GetProperty("behavior").GetString());
+        Assert.False(await s.RespondToApprovalAsync("unknown", ApprovalDecision.Allow));
+    }
+
+    [Fact]
+    public void Policy_classification_takes_the_most_restrictive_level()
+    {
+        var roots = new[] { Dir };
+        var p = PermissionPolicy.Writer with { Commands = PermissionLevel.Allow };
+        JsonElement J(string s) => JsonDocument.Parse(s).RootElement;
+        Assert.Equal(PermissionLevel.Allow, ClaudePolicy.Classify(p, "Write", J($"{{\"file_path\":{JsonSerializer.Serialize(Path.Combine(Dir, "x"))}}}"), roots).Level);
+        var outside = ClaudePolicy.Classify(p, "Write", J($"{{\"file_path\":{JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), "elsewhere", "x"))}}}"), roots);
+        Assert.Equal(PermissionCategory.ExternalDirectories, outside.Category);
+        Assert.Equal(PermissionLevel.Deny, outside.Level);
+        Assert.Equal(PermissionLevel.Allow, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"cargo test\"}"), roots).Level);
+        Assert.Equal(PermissionLevel.Deny, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"git commit -am x\"}"), roots).Level);
+        Assert.Equal(PermissionCategory.GitPush, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"cd x && git push origin main\"}"), roots).Category);
+        Assert.Equal(PermissionLevel.Ask, ClaudePolicy.Classify(p, "SomeNewTool", J("{}"), roots).Level);   // unknown tools are never auto-allowed
+        Assert.Equal(PermissionLevel.Deny, ClaudePolicy.Classify(PermissionPolicy.ReadOnly, "mcp__orchestrator__delegate_task", J("{}"), roots).Level);
+    }
+
+    [Fact]
+    public void Arguments_enforce_denied_categories_and_never_contain_bypass_flags_or_the_token()
+    {
+        var o = Opts(PermissionPolicy.Coordinator) with { OrchestratorMcp = new McpServerRef("orchestrator", "http://127.0.0.1:1/mcp", "supersecrettoken123"), RolePrompt = "role; $(rm -rf) \"quoted\"", Model = "opus", Effort = "high", AdditionalDirectories = ["C:/kit"] };
+        var args = ClaudeProvider.BuildArguments(o, new ClaudeProviderOptions(), "sid", resume: false);
+        Assert.DoesNotContain(args, a => a.Contains("dangerously") || a.Contains("bypassPermissions"));
+        Assert.DoesNotContain(args, a => a.Contains("supersecrettoken123"));
+        var disallowed = args[args.ToList().IndexOf("--disallowedTools") + 1].Split(',');
+        foreach (var t in new[] { "Write", "Edit", "Bash", "PowerShell", "WebFetch", "Agent", "Task" }) Assert.Contains(t, disallowed);
+        Assert.Contains("--strict-mcp-config", args);
+        Assert.Equal("role; $(rm -rf) \"quoted\"", args[args.ToList().IndexOf("--append-system-prompt") + 1]); // passed verbatim as one argument, no shell
+        Assert.Equal("sid", args[args.ToList().IndexOf("--session-id") + 1]);
+        Assert.Contains("--resume", ClaudeProvider.BuildArguments(o, new ClaudeProviderOptions(), "sid", resume: true));
+        // A worker without delegation gets no MCP server at all.
+        Assert.DoesNotContain("--mcp-config", ClaudeProvider.BuildArguments(o with { Permissions = PermissionPolicy.Writer }, new ClaudeProviderOptions(), "sid", false));
+    }
+
+    [Fact]
+    public async Task Unavailable_executable_is_reported_explicitly()
+    {
+        var p = new ClaudeProvider(new ClaudeProviderOptions { ExecutablePath = "definitely-not-installed-claude" }, new SecretRedactor());
+        var status = await p.GetStatusAsync(default);
+        Assert.False(status.ExecutableFound);
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => p.StartSessionAsync(Opts(), default));
+        Assert.Equal(ProviderErrorKind.ExecutableNotFound, ex.Kind);
+    }
+}
+
+public class CodexAdapterTests
+{
+    private static readonly string Dir = TestHost.NewDir("codex-fake");
+    private static SessionOptions Opts(PermissionPolicy? p = null) => new() { LocalSessionId = "s", WorkingDirectory = Dir, Model = "m", Permissions = p ?? PermissionPolicy.ReadOnly };
+
+    /// <summary>Scripted app-server: answers requests and replays recorded notifications when a turn starts.</summary>
+    private static FakeTransport Server(string sandboxType = "readOnly", bool network = false, string[]? turnLines = null, Action<JsonNode, FakeTransport>? onRequest = null)
+    {
+        var t = new FakeTransport();
+        t.OnWrite = (line, tr) =>
+        {
+            var m = JsonNode.Parse(line)!;
+            var method = m["method"]?.GetValue<string>(); var id = m["id"];
+            onRequest?.Invoke(m, tr);
+            if (method == null || id == null) return;
+            string Reply(string result) => $"{{\"jsonrpc\":\"2.0\",\"id\":{id.ToJsonString()},\"result\":{result}}}";
+            switch (method)
+            {
+                case "initialize": tr.Out(Reply("{\"userAgent\":\"fake\"}")); break;
+                case "config/read": tr.Out(Reply("{\"config\":{\"mcp_servers\":{\"fastsh\":{\"enabled\":true},\"other\":{\"enabled\":true}}}}")); break;
+                case "thread/start": case "thread/resume":
+                    tr.Out(Reply($"{{\"thread\":{{\"id\":\"thr_1\"}},\"model\":\"m\",\"sandbox\":{{\"type\":\"{sandboxType}\",\"networkAccess\":{(network ? "true" : "false")}}}}}")); break;
+                case "turn/start":
+                    tr.Out(Reply("{\"turn\":{\"id\":\"turn_1\",\"status\":\"inProgress\"}}"));
+                    foreach (var l in turnLines ?? []) tr.Out(l);
+                    break;
+                case "turn/interrupt":
+                    tr.Out(Reply("{}"));
+                    tr.Out("{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_1\",\"status\":\"interrupted\",\"error\":null}}}");
+                    break;
+            }
+        };
+        return t;
+    }
+
+    private static string[] Notifications(string fixture) => FakeTransport.Fixture(fixture).Where(l => l.Contains("\"method\"")).ToArray();
+
+    private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, Func<AgentEvent, Task>? on = null, CancellationToken ct = default)
+    {
+        var list = new List<AgentEvent>();
+        await foreach (var e in s.RunTurnAsync("hi", ct)) { list.Add(e); if (on != null) await on(e); }
+        return list;
+    }
+
+    [Fact]
+    public async Task Recorded_chat_maps_to_normalized_events_and_user_mcp_servers_are_disabled()
+    {
+        var t = Server(turnLines: Notifications("codex_chat.jsonl"));
+        await using var s = await CodexSession.CreateAsync(new CodexRpc(t), Opts(), new SecretRedactor(), disableUserMcpServers: true, default);
+        Assert.Equal("thr_1", s.ProviderSessionId);
+        string start; lock (t.Written) start = t.Written.Single(w => w.Contains("\"thread/start\""));
+        var p = JsonNode.Parse(start)!["params"]!;
+        Assert.Equal("read-only", p["sandbox"]!.GetValue<string>());
+        Assert.Equal("untrusted", p["approvalPolicy"]!.GetValue<string>());
+        Assert.False(p["config"]!["mcp_servers.fastsh.enabled"]!.GetValue<bool>());
+        Assert.False(p["config"]!["mcp_servers.other.enabled"]!.GetValue<bool>());
+        var ev = await RunAsync(s);
+        Assert.Equal("pong", string.Concat(ev.OfType<TextDelta>().Select(d => d.Text)));
+        Assert.Equal("pong", ev.OfType<MessageCompleted>().Single().Text);
+        Assert.Contains(ev, e => e is UsageReported { InputTokens: > 0 });
+        var done = Assert.IsType<TurnCompleted>(ev[^1]);
+        Assert.Equal(TurnOutcome.Completed, done.Outcome);
+        Assert.Equal("pong", done.FinalText);
+    }
+
+    [Fact]
+    public async Task Command_approval_is_declined_under_a_deny_policy_and_asked_under_ask()
+    {
+        var lines = FakeTransport.Fixture("codex_write_declined.jsonl");
+        var request = lines.Single(l => l.Contains("item/commandExecution/requestApproval"));
+        var before = Notifications("codex_write_declined.jsonl").TakeWhile(l => l != request).ToArray();
+        var after = Notifications("codex_write_declined.jsonl").SkipWhile(l => l != request).Skip(1).ToArray();
+
+        // Deny: answered immediately with "decline", the user is never asked.
+        var t = Server(turnLines: [.. before, request]);
+        t.OnWrite += (line, tr) => { if (line.Contains("\"decision\"")) foreach (var l in after) tr.Out(l); };
+        await using (var s = await CodexSession.CreateAsync(new CodexRpc(t), Opts(), new SecretRedactor(), true, default))
+        {
+            var ev = await RunAsync(s);
+            Assert.DoesNotContain(ev, e => e is ApprovalRequested);
+            Assert.Contains(ev, e => e is ApprovalAutoResolved { Decision: ApprovalDecision.Deny });
+            lock (t.Written) { Assert.Contains(t.Written, w => w.Contains("\"decision\":\"decline\"")); Assert.DoesNotContain(t.Written, w => w.Contains("\"decision\":\"accept\"")); }
+            Assert.Contains(ev, e => e is ToolCallCompleted { IsError: true });
+        }
+        // Ask: surfaced, and the user's denial is what gets sent.
+        var t2 = Server(sandboxType: "workspaceWrite", turnLines: [.. before, request]);
+        t2.OnWrite += (line, tr) => { if (line.Contains("\"decision\"")) foreach (var l in after) tr.Out(l); };
+        await using var s2 = await CodexSession.CreateAsync(new CodexRpc(t2), Opts(PermissionPolicy.Writer), new SecretRedactor(), true, default);
+        var ev2 = await RunAsync(s2, async e => { if (e is ApprovalRequested a) Assert.True(await s2.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny)); });
+        Assert.Contains(ev2, e => e is ApprovalRequested { Category: PermissionCategory.Commands });
+        lock (t2.Written) Assert.Contains(t2.Written, w => w.Contains("\"decision\":\"decline\""));
+    }
+
+    [Fact]
+    public async Task Session_fails_closed_when_codex_reports_a_weaker_sandbox_than_required()
+    {
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => CodexSession.CreateAsync(new CodexRpc(Server(sandboxType: "dangerFullAccess")), Opts(), new SecretRedactor(), true, default));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex.Kind);
+        var ex2 = await Assert.ThrowsAsync<ProviderException>(() => CodexSession.CreateAsync(new CodexRpc(Server(sandboxType: "workspaceWrite", network: true)), Opts(PermissionPolicy.Writer), new SecretRedactor(), true, default));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex2.Kind);
+        var provider = new CodexProvider(new CodexProviderOptions(), new SecretRedactor(), _ => Server());
+        var ex3 = await Assert.ThrowsAsync<ProviderException>(() => provider.StartSessionAsync(Opts(PermissionPolicy.ReadOnly with { Read = PermissionLevel.Deny }), default));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex3.Kind);
+    }
+
+    [Fact]
+    public async Task Model_error_and_process_exit_are_visible_failures()
+    {
+        var t = Server(turnLines:
+        [
+            "{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_1\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"error\",\"params\":{\"error\":{\"message\":\"The 'x' model is not supported when using Codex with a ChatGPT account.\",\"codexErrorInfo\":\"modelNotFound\"},\"willRetry\":false}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_1\",\"status\":\"failed\",\"error\":{\"message\":\"The 'x' model is not supported when using Codex with a ChatGPT account.\",\"codexErrorInfo\":\"modelNotFound\"}}}}",
+        ]);
+        await using (var s = await CodexSession.CreateAsync(new CodexRpc(t), Opts(), new SecretRedactor(), true, default))
+        {
+            var ev = await RunAsync(s);
+            Assert.Equal(ProviderErrorKind.ModelUnavailable, ev.OfType<ProviderError>().Single().Kind);
+            Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        }
+        var t2 = Server(turnLines: ["{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_1\"}}}", "garbage line"]);
+        await using var s2 = await CodexSession.CreateAsync(new CodexRpc(t2), Opts(), new SecretRedactor(), true, default);
+        var ev2 = await RunAsync(s2, e => { if (e is RawDiagnostic { Stream: "malformed" }) t2.Exit(1); return Task.CompletedTask; });
+        Assert.Contains(ev2, e => e is ProviderError { Kind: ProviderErrorKind.ProcessExited });
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev2[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Interrupt_uses_turn_interrupt_with_the_reported_turn_id()
+    {
+        var t = Server(turnLines: ["{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_1\"}}}", "{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"i\",\"delta\":\"x\"}}"]);
+        await using var s = await CodexSession.CreateAsync(new CodexRpc(t), Opts(), new SecretRedactor(), true, default);
+        var ev = await RunAsync(s, async e => { if (e is TextDelta) await s.InterruptAsync(); });
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        lock (t.Written) Assert.Contains(t.Written, w => w.Contains("\"turn/interrupt\"") && w.Contains("turn_1") && w.Contains("thr_1"));
+    }
+
+    [Fact]
+    public void Coordinator_role_is_refused_for_codex_instead_of_pretending()
+    {
+        var provider = new CodexProvider(new CodexProviderOptions(), new SecretRedactor(), _ => Server());
+        var o = Opts(PermissionPolicy.Coordinator) with { OrchestratorMcp = new McpServerRef("orchestrator", "http://127.0.0.1:1/mcp", "tokentokentoken") };
+        var ex = Assert.ThrowsAsync<ProviderException>(() => provider.StartSessionAsync(o, default)).Result;
+        Assert.Equal(ProviderErrorKind.Unsupported, ex.Kind);
+    }
+}

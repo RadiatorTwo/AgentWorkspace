@@ -1,0 +1,140 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:AgentWorkspace.Desktop.ViewModels"
+             xmlns:md="using:AgentWorkspace.Desktop.Markdown"
+             x:Class="AgentWorkspace.Desktop.Views.ChatView"
+             x:DataType="vm:ChatViewModel">
+  <Grid RowDefinitions="Auto,Auto,*,Auto,Auto">
+    <!-- header -->
+    <Border Grid.Row="0" Classes="panel" BorderThickness="0,0,0,1" Padding="12,6">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <TextBlock Text="{Binding KindText}" FontWeight="SemiBold" />
+          <TextBlock Text="{Binding AgentName}" />
+          <TextBlock Text="{Binding ModelText}" Classes="dim small" VerticalAlignment="Center" />
+        </StackPanel>
+        <TextBlock Grid.Column="1" Text="{Binding WorkflowText}" Classes="dim small" Margin="16,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsVisible="{Binding HasWorkflow}" />
+        <TextBlock Grid.Column="2" Text="{Binding BusyText}" Classes="dim small" VerticalAlignment="Center" Margin="0,0,10,0" />
+        <Button Grid.Column="3" Classes="subtle" Content="Export…" Command="{Binding ExportCommand}" ToolTip.Tip="Export this session's history as Markdown or JSON" />
+      </Grid>
+    </Border>
+
+    <!-- stop banner: explains why automatic continuation stopped and lets the user continue deliberately -->
+    <Border Grid.Row="1" Classes="toast warning" Margin="10,8,10,0" IsVisible="{Binding IsStopped}">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Spacing="2">
+          <TextBlock Text="Automatic continuation stopped" FontWeight="SemiBold" />
+          <SelectableTextBlock Text="{Binding StopReason}" TextWrapping="Wrap" />
+        </StackPanel>
+        <Button Grid.Column="1" Content="Continue deliberately" Command="{Binding ResumeCommand}" VerticalAlignment="Center" Margin="10,0,0,0" />
+      </Grid>
+    </Border>
+
+    <!-- messages: virtualised, variable height -->
+    <ScrollViewer Grid.Row="2" Name="Scroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <ItemsControl ItemsSource="{Binding Items}" Margin="10,8,14,8">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel />
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.DataTemplates>
+          <DataTemplate DataType="vm:MessageItem">
+            <Border Classes="message" Classes.user="{Binding IsUser}" CornerRadius="6" Padding="10,7" Margin="0,3">
+              <StackPanel Spacing="4">
+                <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding !IsFolded}">
+                  <TextBlock Text="{Binding Author}" FontWeight="SemiBold" Classes.error="{Binding IsError}" />
+                  <TextBlock Text="{Binding TimeText}" Classes="dim small" VerticalAlignment="Center" />
+                  <TextBlock Text="streaming…" Classes="info small" VerticalAlignment="Center" IsVisible="{Binding IsStreaming}" />
+                </StackPanel>
+                <md:MarkdownView Text="{Binding MarkdownText}" IsVisible="{Binding IsMarkdown}" />
+                <SelectableTextBlock Text="{Binding PlainText}" TextWrapping="Wrap" IsVisible="{Binding IsVerbatim}" Classes.error="{Binding IsError}" />
+                <Expander IsVisible="{Binding IsFolded}" IsExpanded="{Binding IsExpanded}" HorizontalAlignment="Stretch" Padding="8">
+                  <Expander.Header>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <TextBlock Text="{Binding FoldTitle}" Classes="dim" />
+                      <TextBlock Text="{Binding TimeText}" Classes="dim small" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Expander.Header>
+                  <md:MarkdownView Text="{Binding FoldedText}" />
+                </Expander>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+          <DataTemplate DataType="vm:ToolItem">
+            <Expander Margin="0,2" HorizontalAlignment="Stretch" Padding="8">
+              <Expander.Header>
+                <Grid ColumnDefinitions="Auto,Auto,*,Auto">
+                  <Ellipse Classes="dot" Classes.running="{Binding !IsFinished}" Classes.failed="{Binding IsError}" Margin="0,0,8,0" />
+                  <TextBlock Grid.Column="1" Text="{Binding ToolName}" FontWeight="SemiBold" Classes="mono" />
+                  <TextBlock Grid.Column="2" Text="{Binding Summary}" Classes="dim mono" Margin="10,0" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Grid.Column="3" Text="{Binding Status}" Classes="dim small" />
+                </Grid>
+              </Expander.Header>
+              <StackPanel Spacing="4">
+                <TextBlock Text="Input" Classes="section" IsVisible="{Binding HasInput}" />
+                <SelectableTextBlock Text="{Binding Input}" Classes="mono" TextWrapping="Wrap" IsVisible="{Binding HasInput}" />
+                <TextBlock Text="Output" Classes="section" />
+                <SelectableTextBlock Text="{Binding Output, FallbackValue='', TargetNullValue='(no output recorded)'}" Classes="mono" TextWrapping="Wrap" MaxHeight="420" />
+              </StackPanel>
+            </Expander>
+          </DataTemplate>
+          <DataTemplate DataType="vm:TaskCardItem">
+            <Border Classes="card" Margin="24,3,0,3">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Ellipse Classes="dot" Classes.running="{Binding IsRunning}" Classes.done="{Binding IsDone}" Classes.failed="{Binding IsFailed}" Margin="0,0,10,0" />
+                <StackPanel Grid.Column="1" Spacing="1">
+                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="{Binding AgentName}" Classes="dim small" />
+                    <TextBlock Text="{Binding State}" Classes="small" />
+                    <TextBlock Text="{Binding Detail}" Classes="dim small" TextTrimming="CharacterEllipsis" MaxWidth="520" />
+                  </StackPanel>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2">
+                  <Button Classes="subtle" Content="Details" Command="{Binding ShowCommand}" />
+                  <Button Classes="subtle" Content="Worker chat" Command="{Binding OpenWorkerCommand}" />
+                </StackPanel>
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.DataTemplates>
+      </ItemsControl>
+    </ScrollViewer>
+
+    <!-- question from the coordinator (request_user_input) -->
+    <Border Grid.Row="3" Classes="card" Margin="10,0,10,8" IsVisible="{Binding HasQuestion}">
+      <StackPanel Spacing="6">
+        <TextBlock Text="The coordinator needs your input" FontWeight="SemiBold" />
+        <SelectableTextBlock Text="{Binding QuestionText}" TextWrapping="Wrap" />
+        <ItemsControl ItemsSource="{Binding QuestionOptions}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="x:String">
+              <Button Content="{Binding}" Margin="0,0,6,4" Command="{Binding $parent[ItemsControl].((vm:ChatViewModel)DataContext).SubmitAnswerCommand}" CommandParameter="{Binding}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <TextBox Text="{Binding Answer}" PlaceholderText="Type an answer…" />
+          <Button Grid.Column="1" Content="Answer" Margin="6,0,0,0" Command="{Binding SubmitAnswerCommand}" />
+          <Button Grid.Column="2" Classes="subtle" Content="Dismiss" Margin="4,0,0,0" Command="{Binding DismissQuestionCommand}" />
+        </Grid>
+      </StackPanel>
+    </Border>
+
+    <!-- input -->
+    <Border Grid.Row="4" Classes="panel" BorderThickness="0,1,0,0" Padding="10,8">
+      <Grid ColumnDefinitions="*,Auto,Auto">
+        <TextBox Name="InputBox" Text="{Binding Input}" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="180" MinHeight="34"
+                 IsEnabled="{Binding CanSend}" PlaceholderText="Message the agent — Enter sends, Shift+Enter adds a line" />
+        <Button Grid.Column="1" Content="Interrupt" Margin="8,0,0,0" VerticalAlignment="Bottom" Command="{Binding InterruptCommand}" IsVisible="{Binding IsBusy}" ToolTip.Tip="Interrupt the running turn (Esc)" />
+        <Button Grid.Column="2" Classes="accent" Content="Send" Margin="8,0,0,0" VerticalAlignment="Bottom" Command="{Binding SendCommand}" IsEnabled="{Binding CanSend}" />
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

@@ -1,0 +1,108 @@
+using System.ComponentModel;
+using AgentWorkspace.Desktop.Services;
+using AgentWorkspace.Desktop.ViewModels;
+using Avalonia.Controls;
+using Avalonia.Threading;
+
+namespace AgentWorkspace.Desktop.Views;
+
+public sealed partial class MainWindow : Window
+{
+    private MainViewModel? _vm;
+    private double _left = 290, _right = 380, _bottom = 230;
+    private bool _closing, _closed;
+    private DispatcherTimer? _timer;
+    private SettingsWindow? _settings;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        _timer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => _vm?.Notifications.ExpireToasts());
+        _timer.Start();
+        Closing += OnClosing;
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        base.OnDataContextChanged(e);
+        if (_vm != null) { _vm.PropertyChanged -= OnVmChanged; _vm.SettingsRequested -= ShowSettings; _vm.Output.Appended -= OnOutputAppended; }
+        _vm = DataContext as MainViewModel;
+        if (_vm != null) { _vm.PropertyChanged += OnVmChanged; _vm.SettingsRequested += ShowSettings; _vm.Output.Appended += OnOutputAppended; ApplyPanels(); }
+    }
+
+    private void OnVmChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(MainViewModel.ShowLeft) or nameof(MainViewModel.ShowRight) or nameof(MainViewModel.ShowBottom)) ApplyPanels();
+    }
+
+    /// <summary>Restores the persisted layout once settings are loaded.</summary>
+    public void ApplySavedLayout(AppSettings s)
+    {
+        _left = Math.Clamp(s.LeftWidth, 180, 700); _right = Math.Clamp(s.RightWidth, 220, 900); _bottom = Math.Clamp(s.BottomHeight, 100, 700);
+        if (s.WindowWidth >= MinWidth && s.WindowHeight >= MinHeight && WindowState == WindowState.Normal) { Width = s.WindowWidth; Height = s.WindowHeight; }
+        if (s.WindowMaximized) WindowState = WindowState.Maximized;
+        ApplyPanels();
+    }
+
+    private void ApplyPanels()
+    {
+        if (_vm == null) return;
+        var cols = Body.ColumnDefinitions; var rows = Center.RowDefinitions;
+        if (LeftPane.IsVisible && cols[0].ActualWidth > 0) _left = cols[0].ActualWidth;
+        if (RightPane.IsVisible && cols[4].ActualWidth > 0) _right = cols[4].ActualWidth;
+        if (BottomPane.IsVisible && rows[2].ActualHeight > 0) _bottom = rows[2].ActualHeight;
+        LeftPane.IsVisible = LeftSplitter.IsVisible = _vm.ShowLeft;
+        RightPane.IsVisible = RightSplitter.IsVisible = _vm.ShowRight;
+        BottomPane.IsVisible = BottomSplitter.IsVisible = _vm.ShowBottom;
+        cols[0].Width = new GridLength(_vm.ShowLeft ? _left : 0); cols[1].Width = new GridLength(_vm.ShowLeft ? 4 : 0);
+        cols[4].Width = new GridLength(_vm.ShowRight ? _right : 0); cols[3].Width = new GridLength(_vm.ShowRight ? 4 : 0);
+        rows[2].Height = new GridLength(_vm.ShowBottom ? _bottom : 0); rows[1].Height = new GridLength(_vm.ShowBottom ? 4 : 0);
+    }
+
+    private AppSettings CaptureLayout(AppSettings current)
+    {
+        var cols = Body.ColumnDefinitions; var rows = Center.RowDefinitions;
+        if (LeftPane.IsVisible && cols[0].ActualWidth > 0) _left = cols[0].ActualWidth;
+        if (RightPane.IsVisible && cols[4].ActualWidth > 0) _right = cols[4].ActualWidth;
+        if (BottomPane.IsVisible && rows[2].ActualHeight > 0) _bottom = rows[2].ActualHeight;
+        var normal = WindowState == WindowState.Normal;
+        return current with { LeftWidth = _left, RightWidth = _right, BottomHeight = _bottom, WindowWidth = normal ? Width : current.WindowWidth, WindowHeight = normal ? Height : current.WindowHeight, WindowMaximized = WindowState == WindowState.Maximized };
+    }
+
+    private void OnOutputAppended()
+    {
+        // Follow the log only while its last line is selected or nothing is selected (the user is not inspecting older lines).
+        if (_vm == null || !BottomPane.IsVisible || _vm.BottomTabIndex != 0) return;
+        var count = _vm.Output.Lines.Count;
+        if (count > 0 && OutputList.SelectedIndex < 0) OutputList.ScrollIntoView(count - 1);
+    }
+
+    private void ShowSettings()
+    {
+        if (_vm == null) return;
+        if (_settings != null) { _settings.Activate(); return; }
+        var vm = new SettingsViewModel(_vm.Services, _vm);
+        _settings = new SettingsWindow { DataContext = vm };
+        _settings.Closed += (_, _) => _settings = null;
+        _settings.Show(this);
+        _ = vm.LoadAsync();
+    }
+
+    /// <summary>Closing persists the layout and stops owned provider processes before the window goes away.</summary>
+    private async void OnClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_closed || _vm == null) return;
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        _timer?.Stop();
+        try
+        {
+            var layout = CaptureLayout(_vm.Services.Settings.Current);
+            await Task.Run(() => _vm.ShutdownAsync(layout)).WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        catch (Exception) { /* shutdown must never keep the window open */ }
+        _closed = true;
+        Close();
+    }
+}

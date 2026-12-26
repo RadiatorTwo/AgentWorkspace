@@ -1,0 +1,197 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="AgentWorkspace.Desktop.App"
+             RequestedThemeVariant="Dark">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="AppBackgroundBrush" Color="#17181B" />
+          <SolidColorBrush x:Key="PanelBrush" Color="#1F2024" />
+          <SolidColorBrush x:Key="PanelAltBrush" Color="#26282D" />
+          <SolidColorBrush x:Key="PanelBorderBrush" Color="#34373E" />
+          <SolidColorBrush x:Key="SubtleTextBrush" Color="#9AA0AB" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#6C9EF8" />
+          <SolidColorBrush x:Key="UserBubbleBrush" Color="#2A3550" />
+          <SolidColorBrush x:Key="CodeBackgroundBrush" Color="#15161A" />
+          <SolidColorBrush x:Key="CodeInlineBrush" Color="#30333B" />
+          <SolidColorBrush x:Key="CodeKeywordBrush" Color="#7AA8F5" />
+          <SolidColorBrush x:Key="CodeStringBrush" Color="#D9A066" />
+          <SolidColorBrush x:Key="CodeCommentBrush" Color="#7B8494" />
+          <SolidColorBrush x:Key="CodeNumberBrush" Color="#B5CEA8" />
+          <SolidColorBrush x:Key="CodeTypeBrush" Color="#58C2B0" />
+          <SolidColorBrush x:Key="LinkBrush" Color="#7FB2FF" />
+          <SolidColorBrush x:Key="QuoteBorderBrush" Color="#555B66" />
+          <SolidColorBrush x:Key="ErrorBrush" Color="#F0706A" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#E5B455" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#62C48A" />
+          <SolidColorBrush x:Key="InfoBrush" Color="#6C9EF8" />
+          <SolidColorBrush x:Key="DiffAddBrush" Color="#1F3D2B" />
+          <SolidColorBrush x:Key="DiffDelBrush" Color="#4A2426" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackground" Color="#26282D" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackgroundPointerOver" Color="#2D3036" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackgroundPressed" Color="#2D3036" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrush" Color="#34373E" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrushPointerOver" Color="#34373E" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrushPressed" Color="#34373E" />
+          <SolidColorBrush x:Key="ExpanderContentBackground" Color="#1F2024" />
+          <SolidColorBrush x:Key="ExpanderContentBorderBrush" Color="#34373E" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="AppBackgroundBrush" Color="#F3F4F6" />
+          <SolidColorBrush x:Key="PanelBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="PanelAltBrush" Color="#F5F6F8" />
+          <SolidColorBrush x:Key="PanelBorderBrush" Color="#D9DCE2" />
+          <SolidColorBrush x:Key="SubtleTextBrush" Color="#5E6672" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#2F6FE4" />
+          <SolidColorBrush x:Key="UserBubbleBrush" Color="#E4EDFF" />
+          <SolidColorBrush x:Key="CodeBackgroundBrush" Color="#F4F5F7" />
+          <SolidColorBrush x:Key="CodeInlineBrush" Color="#E7E9ED" />
+          <SolidColorBrush x:Key="CodeKeywordBrush" Color="#1F5FD0" />
+          <SolidColorBrush x:Key="CodeStringBrush" Color="#A3501A" />
+          <SolidColorBrush x:Key="CodeCommentBrush" Color="#6B7480" />
+          <SolidColorBrush x:Key="CodeNumberBrush" Color="#2E7D32" />
+          <SolidColorBrush x:Key="CodeTypeBrush" Color="#0F7F70" />
+          <SolidColorBrush x:Key="LinkBrush" Color="#1F5FD0" />
+          <SolidColorBrush x:Key="QuoteBorderBrush" Color="#B8BEC8" />
+          <SolidColorBrush x:Key="ErrorBrush" Color="#C6362F" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#A9710A" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#23803F" />
+          <SolidColorBrush x:Key="InfoBrush" Color="#2F6FE4" />
+          <SolidColorBrush x:Key="DiffAddBrush" Color="#DDF4E4" />
+          <SolidColorBrush x:Key="DiffDelBrush" Color="#FBE1E0" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackground" Color="#F5F6F8" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackgroundPointerOver" Color="#ECEEF2" />
+          <SolidColorBrush x:Key="ExpanderHeaderBackgroundPressed" Color="#ECEEF2" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrush" Color="#D9DCE2" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrushPointerOver" Color="#D9DCE2" />
+          <SolidColorBrush x:Key="ExpanderHeaderBorderBrushPressed" Color="#D9DCE2" />
+          <SolidColorBrush x:Key="ExpanderContentBackground" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="ExpanderContentBorderBrush" Color="#D9DCE2" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+      <x:Double x:Key="ExpanderMinHeight">30</x:Double>
+      <FontFamily x:Key="MonoFont">Cascadia Mono,Cascadia Code,Consolas,DejaVu Sans Mono,Liberation Mono,Menlo,monospace</FontFamily>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme DensityStyle="Compact" />
+    <Style Selector="Window">
+      <Setter Property="Background" Value="{DynamicResource AppBackgroundBrush}" />
+      <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="Border.panel">
+      <Setter Property="Background" Value="{DynamicResource PanelBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
+    </Style>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{DynamicResource PanelAltBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="10,7" />
+    </Style>
+    <Style Selector="TextBlock.dim">
+      <Setter Property="Foreground" Value="{DynamicResource SubtleTextBrush}" />
+    </Style>
+    <Style Selector="TextBlock.small">
+      <Setter Property="FontSize" Value="11.5" />
+    </Style>
+    <Style Selector="TextBlock.section">
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Foreground" Value="{DynamicResource SubtleTextBrush}" />
+      <Setter Property="Margin" Value="0,8,0,3" />
+    </Style>
+    <Style Selector="TextBlock.mono">
+      <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+    <Style Selector="SelectableTextBlock.mono">
+      <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+    <Style Selector="TextBlock.error">
+      <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}" />
+    </Style>
+    <Style Selector="TextBlock.warning">
+      <Setter Property="Foreground" Value="{DynamicResource WarningBrush}" />
+    </Style>
+    <Style Selector="TextBlock.info">
+      <Setter Property="Foreground" Value="{DynamicResource InfoBrush}" />
+    </Style>
+    <Style Selector="TextBlock.success">
+      <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}" />
+    </Style>
+    <Style Selector="Button.subtle">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="8,3" />
+    </Style>
+    <Style Selector="ToggleButton.subtle">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="8,3" />
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton#ExpanderHeader">
+      <Setter Property="MinHeight" Value="30" />
+      <Setter Property="Padding" Value="10,2,4,2" />
+    </Style>
+    <Style Selector="Button.accent">
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="Foreground" Value="White" />
+    </Style>
+    <Style Selector="Ellipse.dot">
+      <Setter Property="Width" Value="9" />
+      <Setter Property="Height" Value="9" />
+      <Setter Property="Fill" Value="{DynamicResource SubtleTextBrush}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Ellipse.dot.running">
+      <Setter Property="Fill" Value="{DynamicResource InfoBrush}" />
+    </Style>
+    <Style Selector="Ellipse.dot.done">
+      <Setter Property="Fill" Value="{DynamicResource SuccessBrush}" />
+    </Style>
+    <Style Selector="Ellipse.dot.failed">
+      <Setter Property="Fill" Value="{DynamicResource ErrorBrush}" />
+    </Style>
+    <Style Selector="Border.toast">
+      <Setter Property="Background" Value="{DynamicResource PanelAltBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource PanelBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1,1,1,1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="10,6" />
+    </Style>
+    <Style Selector="Border.toast.error">
+      <Setter Property="BorderBrush" Value="{DynamicResource ErrorBrush}" />
+    </Style>
+    <Style Selector="Border.toast.warning">
+      <Setter Property="BorderBrush" Value="{DynamicResource WarningBrush}" />
+    </Style>
+    <Style Selector="Border.diff.added">
+      <Setter Property="Background" Value="{DynamicResource DiffAddBrush}" />
+    </Style>
+    <Style Selector="Border.diff.removed">
+      <Setter Property="Background" Value="{DynamicResource DiffDelBrush}" />
+    </Style>
+    <Style Selector="Border.message.user">
+      <Setter Property="Background" Value="{DynamicResource UserBubbleBrush}" />
+    </Style>
+    <Style Selector="ListBoxItem">
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="MinHeight" Value="0" />
+    </Style>
+    <Style Selector="ListBox.log ListBoxItem">
+      <Setter Property="Padding" Value="8,0" />
+    </Style>
+    <Style Selector="TabControl.compact TabItem">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="MinHeight" Value="30" />
+      <Setter Property="Padding" Value="10,2" />
+    </Style>
+    <Style Selector="GridSplitter">
+      <Setter Property="Background" Value="{DynamicResource PanelBorderBrush}" />
+    </Style>
+  </Application.Styles>
+</Application>

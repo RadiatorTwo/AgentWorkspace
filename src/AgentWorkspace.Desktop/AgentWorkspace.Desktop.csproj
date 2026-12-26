@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="Markdig" Version="1.8.0" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\AgentWorkspace.Core\AgentWorkspace.Core.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Infrastructure\AgentWorkspace.Infrastructure.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Persistence\AgentWorkspace.Persistence.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Mcp\AgentWorkspace.Mcp.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Orchestration\AgentWorkspace.Orchestration.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Providers.Claude\AgentWorkspace.Providers.Claude.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Providers.Codex\AgentWorkspace.Providers.Codex.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="AgentWorkspace.Tests" />
+  </ItemGroup>
+</Project>

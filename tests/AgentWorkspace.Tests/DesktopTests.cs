@@ -1,0 +1,542 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using AgentWorkspace.Core.Abstractions;
+using AgentWorkspace.Core.Domain;
+using AgentWorkspace.Core.Permissions;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Core.Tasks;
+using AgentWorkspace.Desktop;
+using AgentWorkspace.Desktop.Markdown;
+using AgentWorkspace.Desktop.Services;
+using AgentWorkspace.Desktop.ViewModels;
+using AgentWorkspace.Desktop.Views;
+using AgentWorkspace.Orchestration;
+using AgentWorkspace.Tests.Support;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace AgentWorkspace.Tests;
+
+public static class HeadlessEntry
+{
+    public static AppBuilder BuildAvaloniaApp() => AppBuilder.Configure<App>().UseSkia().UseHarfBuzz().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).WithInterFont();
+}
+
+/// <summary>One headless Avalonia session shared by all UI tests (real controls, real layout, Skia rendering, no display).</summary>
+public sealed class HeadlessFixture : IDisposable
+{
+    public HeadlessUnitTestSession Session { get; } = HeadlessUnitTestSession.StartNew(typeof(HeadlessEntry));
+    /// <summary>The session's dispatcher thread is a background thread; waiting for it at process end can block, so it is given a bounded time.</summary>
+    public void Dispose() => Task.Run(Session.Dispose).Wait(TimeSpan.FromSeconds(3));
+    /// <summary>Runs a test body on the headless UI thread and awaits it to the end (Dispatch only awaits Func&lt;Task&lt;T&gt;&gt;).</summary>
+    public Task Run(Func<Task> test) => Session.Dispatch(async () => { await test(); return true; }, CancellationToken.None);
+
+    public static async Task Until(Func<bool> condition, int timeoutMs = 15000, string what = "condition")
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs) throw new TimeoutException("Timed out waiting for " + what);
+            await Task.Delay(15);
+        }
+    }
+
+    public static string ShotDir()
+    {
+        var dir = Environment.GetEnvironmentVariable("AW_SCREENSHOT_DIR");
+        if (string.IsNullOrWhiteSpace(dir)) dir = Path.Combine(Path.GetTempPath(), "agentworkspace-shots");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    /// <summary>Saves a rendered frame for visual review. Returns false when the headless renderer produced no frame.</summary>
+    public static bool Shot(Window window, string name)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            using var frame = window.CaptureRenderedFrame();
+            if (frame == null) continue;
+            using var file = File.Create(Path.Combine(ShotDir(), name + ".png"));
+#pragma warning disable CS0618 // the PNG default of the older overload is exactly what is wanted here
+            frame.Save(file);
+#pragma warning restore CS0618
+            return true;
+        }
+        Console.Error.WriteLine($"[shot] no frame rendered for '{name}'");
+        return false;
+    }
+}
+
+[CollectionDefinition("ui", DisableParallelization = true)]
+public sealed class UiCollection : ICollectionFixture<HeadlessFixture>;
+
+/// <summary>Desktop shell tests with MOCK providers: they prove the UI and its wiring, not the real CLIs.</summary>
+[Collection("ui")]
+public class DesktopTests(HeadlessFixture ui)
+{
+    private sealed class Shell : IAsyncDisposable
+    {
+        public required ServiceProvider Sp { get; init; }
+        public required MainViewModel Vm { get; init; }
+        public required MainWindow Window { get; init; }
+        public required MockProvider Claude { get; init; }
+        public required MockProvider Codex { get; init; }
+        public AppServices S => Sp.GetRequiredService<AppServices>();
+        public async ValueTask DisposeAsync()
+        {
+            Window.DataContext = null;
+            await Task.Run(() => Vm.ShutdownAsync(null));
+            await Sp.DisposeAsync();
+        }
+    }
+
+    private static async Task<Shell> StartAsync(bool show = true)
+    {
+        var claude = new MockProvider("claude"); var codex = new MockProvider("codex");
+        var sp = AppHost.Build(TestHost.NewDir("desktop-data"), new AvaloniaUiPump(), s =>
+        {
+            s.RemoveAll<IAgentProvider>();
+            s.AddSingleton<IAgentProvider>(claude); s.AddSingleton<IAgentProvider>(codex);
+        });
+        var vm = sp.GetRequiredService<MainViewModel>();
+        var window = new MainWindow { DataContext = vm, Width = 1500, Height = 900 };
+        if (show) window.Show();
+        await Task.Run(vm.InitializeAsync);
+        await HeadlessFixture.Until(() => !vm.IsStarting, what: "startup");
+        return new Shell { Sp = sp, Vm = vm, Window = window, Claude = claude, Codex = codex };
+    }
+
+    private static JsonObject T(string agent, string title, string intent = "write") => new() { ["agent_id"] = agent, ["title"] = title, ["instructions"] = "do " + title, ["intent"] = intent };
+
+    [Fact]
+    public Task Shell_runs_a_delegation_end_to_end_and_shows_it() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm;
+        var turn = 0;
+        shell.Claude.Handler = Coordinator;
+        shell.Codex.Handler = (s, p, ct) => MockSession.Reply("Implemented.", "{\"summary\":\"translated the function\",\"changed_files\":[\"src/lib.rs\"],\"verification\":[{\"name\":\"cargo test\",\"status\":\"passed\",\"detail\":\"12 tests\"}]}");
+
+        var dir = TestHost.NewDir("ui-project");
+        var project = await vm.AddProjectDirectoryAsync(dir);
+        Assert.NotNull(project);
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project!.Id && vm.TeamAgents.Count == 6, what: "project selection");
+        Assert.Equal("Recomp Development", vm.TeamName);
+        Assert.Equal(dir, project!.PrimaryDirectory, ignoreCase: OperatingSystem.IsWindows());
+        Assert.Empty(Directory.EnumerateFileSystemEntries(dir));           // opening the project wrote nothing into it
+
+        await vm.NewCoordinatorSessionCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.SelectedChat is { IsLoaded: true }, what: "chat tab");
+        var chat = vm.SelectedChat!;
+        Assert.True(chat.IsCoordinator);
+        chat.Input = "Translate `sub_401000` to Rust and verify it.";
+        chat.SendCommand.Execute(null);
+
+        await HeadlessFixture.Until(() => vm.Tasks.Completed == 1 && chat.WorkflowText.StartsWith("Workflow completed") && !chat.IsBusy, what: "workflow completion");
+        await Task.Delay(150);
+        var messages = chat.Items.OfType<MessageItem>().ToList();
+        Assert.Single(messages, m => m.IsUser);
+        Assert.Contains(messages, m => m.IsAssistant && m.Text.Contains("delegated") && !m.IsStreaming);
+        Assert.Contains(messages, m => m.Role == MessageRole.Orchestrator);                 // the automatic continuation with structured results
+        var card = Assert.Single(chat.Items.OfType<TaskCardItem>());
+        Assert.Equal(TaskState.Completed, card.State);
+        Assert.Contains(chat.Items.OfType<ToolItem>(), t => t.ToolName.Contains("delegate_task") || t.IsFinished);
+        Assert.Equal(1, vm.Tasks.Items.Count);
+        Assert.Equal(0, vm.ActiveAgents);
+        Assert.Contains(vm.Sessions, s => s.Record.Kind == SessionKind.Worker);
+        Assert.Contains(vm.Activity.Items, a => a.Source == "scheduler" && a.Text.Contains("Completed"));
+
+        // task details and worker chat tab
+        vm.ShowTask(card.TaskId);
+        await HeadlessFixture.Until(() => vm.Tasks.HasSelection && vm.Tasks.Detail.Contains("worker claim"), what: "task detail");
+        Assert.Contains("translated the function", vm.Tasks.Detail);
+        Assert.False(vm.Tasks.CanCancel);
+        await vm.OpenWorkerChatAsync(card.TaskId);
+        await HeadlessFixture.Until(() => vm.Chats.Count == 2 && vm.SelectedChat is { IsWorker: true, IsLoaded: true }, what: "worker tab");
+        Assert.False(vm.SelectedChat!.CanSend);
+        vm.SelectedChat = chat;
+        await Task.Delay(200);
+        HeadlessFixture.Shot(shell.Window, "shell-dark");
+
+        // theme switch re-renders without errors
+        ((App)Application.Current!).ApplyTheme("Light");
+        await Task.Delay(200);
+        HeadlessFixture.Shot(shell.Window, "shell-light");
+        ((App)Application.Current!).ApplyTheme("Dark");
+
+        async IAsyncEnumerable<AgentEvent> Coordinator(MockSession s, string prompt, [EnumeratorCancellation] CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref turn) == 1)
+            {
+                yield return new ToolCallStarted("c1", "mcp__orchestrator__delegate_task", "{\"agent_id\":\"agent_recomp_developer\"}");
+                var agents = await s.CallToolAsync("list_agents", new JsonObject(), ct);
+                var dev = agents["agents"]!.AsArray().First(a => a!["provider"]!.GetValue<string>() == "codex")!["agent_id"]!.GetValue<string>();
+                var r = await s.CallToolAsync("delegate_task", T(dev, "Translate sub_401000"), ct);
+                yield return new ToolCallCompleted("c1", "mcp__orchestrator__delegate_task", r.ToJsonString(), false);
+                foreach (var part in new[] { "I **delegated** the translation ", "to the Recomp Developer.\n\n", "```rust\nfn sub_401000(a: u32) -> u32 {\n    a.wrapping_add(1) // placeholder\n}\n```\n", "\n- waiting for the result\n" })
+                {
+                    yield return new TextDelta("m1", part);
+                    await Task.Delay(60, ct);
+                }
+                yield return new MessageCompleted("m1", "I **delegated** the translation to the Recomp Developer.\n\n```rust\nfn sub_401000(a: u32) -> u32 {\n    a.wrapping_add(1) // placeholder\n}\n```\n\n- waiting for the result\n");
+                yield return new TurnCompleted(TurnOutcome.Completed, "delegated", null);
+            }
+            else
+            {
+                await s.CallToolAsync("complete_workflow", new JsonObject { ["summary"] = "sub_401000 translated and verified" }, ct);
+                yield return new MessageCompleted("m2", "Done. The worker reports `cargo test` passed (**worker claim**, not observed by the backend).");
+                yield return new TurnCompleted(TurnOutcome.Completed, "done", null);
+            }
+        }
+    });
+
+    [Fact]
+    public Task Ten_thousand_errors_neither_block_the_ui_nor_create_ten_thousand_controls() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var n = shell.S.Notifications;
+        n.DismissAll();
+        var uiBlocked = TimeSpan.Zero; var maxGap = TimeSpan.Zero;
+        // heartbeat on the UI thread: measures the longest stall while producers hammer the sink from background threads
+        var last = Stopwatch.GetTimestamp(); var running = true;
+        var heartbeat = new DispatcherTimer(TimeSpan.FromMilliseconds(10), DispatcherPriority.Normal, (_, _) =>
+        {
+            var now = Stopwatch.GetTimestamp(); var gap = Stopwatch.GetElapsedTime(last, now); last = now;
+            if (running && gap > maxGap) maxGap = gap;
+        });
+        heartbeat.Start();
+        var sw = Stopwatch.StartNew();
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+        {
+            for (var i = 0; i < 1250; i++) n.Notify(NotificationSeverity.Error, "Provider crashed", "codex exited with code 1", "codex");       // 10,000 identical
+            for (var i = 0; i < 1250; i++) n.Notify(NotificationSeverity.Error, $"Distinct failure {t}-{i}", "detail " + i, "worker");               // 10,000 distinct
+        })));
+        var produce = sw.Elapsed;
+        await HeadlessFixture.Until(() => n.Center.Any(i => i.Count == 10000), what: "merged notification");
+        await Task.Delay(300);
+        running = false; heartbeat.Stop();
+
+        Assert.Equal(20000, n.Received);
+        Assert.True(n.Toasts.Count <= NotificationService.MaxToasts, $"toasts: {n.Toasts.Count}");
+        Assert.True(n.Center.Count <= NotificationService.MaxCenterItems, $"center: {n.Center.Count}");
+        Assert.Equal(10000, n.Center.Single(i => i.Title == "Provider crashed").Count);
+        // real controls: at most three toast visuals, and the virtualised Problems list realises only what is visible
+        shell.Vm.ShowProblemsCommand.Execute(null);
+        shell.Vm.IsNotificationCenterOpen = true;
+        await Task.Delay(300);
+        var toastVisuals = shell.Window.GetVisualDescendants().OfType<Border>().Count(b => b.Classes.Contains("toast") && b.DataContext is NotificationItem && b.IsEffectivelyVisible);
+        Assert.InRange(toastVisuals, 1, 3);
+        var itemVisuals = shell.Window.GetVisualDescendants().OfType<ListBoxItem>().Count(i => i.DataContext is NotificationItem);
+        Assert.True(itemVisuals < 200, $"realised notification rows: {itemVisuals}");
+        Assert.True(maxGap < TimeSpan.FromMilliseconds(500), $"UI thread stalled for {maxGap.TotalMilliseconds:F0} ms (production took {produce.TotalMilliseconds:F0} ms)");
+        HeadlessFixture.Shot(shell.Window, "notification-flood");
+
+        // dismiss-all empties toasts and centre and is persisted
+        shell.Vm.DismissAllNotificationsCommand.Execute(null);
+        Assert.Empty(n.Toasts); Assert.Empty(n.Center);
+        await shell.Sp.GetRequiredService<AgentWorkspace.Persistence.Database>().FlushAsync();
+        Assert.DoesNotContain(await shell.Sp.GetRequiredService<INotificationStore>().ListAsync(1000), r => !r.Dismissed);
+    });
+
+    [Fact]
+    public Task Large_history_is_virtualised_and_bounded() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm; var s = shell.S;
+        var project = (await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-history")))!;
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project.Id && vm.TeamAgents.Count > 0);
+        var agent = vm.TeamAgents.First(a => !a.IsCoordinator).Agent;
+        var session = await s.Engine.CreateSessionAsync(project, agent, SessionKind.Direct, "Large history");
+        var start = DateTimeOffset.UtcNow.AddHours(-1);
+        var writes = new List<Task>();
+        for (var i = 0; i < 6000; i++)
+            writes.Add(s.Sessions.AppendMessageAsync(new ChatMessage { Id = Ids.New("msg"), SessionId = session.Id, Role = i % 2 == 0 ? MessageRole.User : MessageRole.Assistant, Kind = "message", CreatedAt = start.AddSeconds(i),
+                Text = i % 2 == 0 ? $"Question {i}" : $"## Answer {i}\n\nSome **markdown** with `code` and a list:\n\n- one\n- two\n\n```rust\nfn f{i}() -> u32 {{ {i} }}\n```" }));
+        await Task.WhenAll(writes);
+        var sw = Stopwatch.StartNew();
+        await vm.OpenSessionAsync(session);
+        await HeadlessFixture.Until(() => vm.SelectedChat is { IsLoaded: true }, what: "chat load");
+        await Task.Delay(400);
+        var chat = vm.SelectedChat!;
+        Assert.InRange(chat.Items.Count, 1000, ChatViewModel.MaxItems);      // the newest part of the history; the rest stays in the database
+        var view = shell.Window.GetVisualDescendants().OfType<ChatView>().Single();
+        var rendered = view.GetVisualDescendants().OfType<MarkdownView>().Count();
+        Assert.True(rendered < 120, $"markdown views realised: {rendered} for {chat.Items.Count} items");
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"opening took {sw.Elapsed.TotalSeconds:F1}s");
+        // the view starts at the end of the conversation
+        var scroll = view.GetVisualDescendants().OfType<ScrollViewer>().First(x => x.Name == "Scroll");
+        Assert.True(scroll.Extent.Height > scroll.Viewport.Height * 5);
+        Assert.True(scroll.Offset.Y > scroll.Extent.Height - scroll.Viewport.Height - 200, $"offset {scroll.Offset.Y} of {scroll.Extent.Height}");
+
+        // output panel: 100,000 lines keep a bounded tail
+        var lines = Enumerable.Range(0, 100_000).Select(i => new OutputLine("12:00:00", "worker", "line " + i, false)).ToList();
+        vm.Output.AddRange(lines);
+        Assert.Equal(OutputViewModel.MaxLines, vm.Output.Lines.Count);
+        Assert.Equal("line 99999", vm.Output.Lines[^1].Text);
+        Assert.Equal(100_000 - OutputViewModel.MaxLines, vm.Output.DroppedLines);
+        for (var i = 0; i < 2000; i++) vm.Activity.Add(DateTimeOffset.UtcNow, "x", "event " + i);
+        Assert.Equal(ActivityViewModel.MaxItems, vm.Activity.Items.Count);
+    });
+
+    [Fact]
+    public Task Approvals_wait_in_their_own_panel_and_a_denial_reaches_the_agent() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm;
+        ApprovalDecision? seen = null;
+        shell.Claude.Handler = Ask;
+        var project = (await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-approval")))!;
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project.Id && vm.TeamAgents.Count > 0);
+        var assistant = vm.TeamAgents.First(a => a.Agent.ProviderId == "claude" && !a.IsCoordinator);
+        await assistant.StartChatCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.SelectedChat is { IsLoaded: true });
+        var chat = vm.SelectedChat!;
+        chat.Input = "write a file"; chat.SendCommand.Execute(null);
+        await HeadlessFixture.Until(() => vm.Approvals.Pending.Count == 1, what: "approval request");
+        Assert.True(vm.ShowBottom); Assert.Equal(3, vm.BottomTabIndex);                      // the dedicated panel comes forward, non-modally
+        Assert.DoesNotContain(vm.Notifications.Toasts, t => t.Title.Contains("pproval")); // approvals are never toasts
+        Assert.True(chat.IsBusy);
+        HeadlessFixture.Shot(shell.Window, "approval-pending");
+        await vm.Approvals.Pending[0].DenyCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => seen != null && !chat.IsBusy, what: "denial delivery");
+        Assert.Equal(ApprovalDecision.Deny, seen);
+        Assert.Empty(vm.Approvals.Pending);
+        Assert.Equal("Denied", vm.Approvals.History[0].StateText);
+
+        async IAsyncEnumerable<AgentEvent> Ask(MockSession s, string prompt, [EnumeratorCancellation] CancellationToken ct)
+        {
+            var tcs = s.Approvals["req-1"] = new TaskCompletionSource<ApprovalDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+            yield return new ApprovalRequested("req-1", PermissionCategory.Write, "Write", "write notes.txt", "{\"file_path\":\"notes.txt\"}");
+            seen = await tcs.Task.WaitAsync(ct);
+            yield return new MessageCompleted("m", "I could not write the file because the request was denied.");
+            yield return new TurnCompleted(TurnOutcome.Completed, "denied", null);
+        }
+    });
+
+    [Fact]
+    public Task Settings_validate_roles_and_round_trip_import_export() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm; var s = shell.S;
+        var project = (await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-settings")))!;
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project.Id && vm.TeamAgents.Count > 0);
+        var settings = new SettingsViewModel(s, vm);
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Count == 6 && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
+        Assert.All(settings.Providers, p => Assert.True(p.IsOk));
+        HeadlessFixture.Shot(window, "settings");
+
+        // unsupported effort for a reported model is rejected before it can be saved
+        var dev = settings.Agents.First(a => a.ProviderId == "codex");
+        settings.SelectedAgent = dev;
+        dev.Model = "mock-default"; dev.Effort = "ultra";
+        Assert.False(dev.IsValid); Assert.Contains("not supported", dev.Validation);
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        Assert.NotEqual("ultra", (await s.Agents.GetAgentAsync(dev.Id))!.Effort);
+        dev.Effort = "high";
+        Assert.True(dev.IsValid, dev.Validation);
+        Assert.Contains(ModelResolver.HighestEffort, dev.EffortOptions);
+
+        // project override changes the effective agent for this project only
+        var template = settings.Agents.First(a => a.Name == "Recomp Assistant");
+        settings.SelectedAgent = template;
+        settings.CreateOverrideCommand.Execute(null);
+        var ov = settings.SelectedAgent!;
+        Assert.True(ov.IsOverride);
+        ov.Name = "Recomp Assistant (strict)"; ov.Permissions.First(p => p.Category == PermissionCategory.Network).Level = PermissionLevel.Deny;
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.TeamAgents.Any(a => a.IsOverridden && a.Name == "Recomp Assistant (strict)"), what: "override in team panel");
+        var effective = await AgentOverrides.GetEffectiveAsync(s.Agents, template.Id, project.Id);
+        Assert.Equal("Recomp Assistant (strict)", effective!.Name); Assert.Equal(template.Id, effective.Id);
+        Assert.Equal("Recomp Assistant", (await AgentOverrides.GetEffectiveAsync(s.Agents, template.Id, "another-project"))!.Name);
+
+        // a team needs exactly one coordinator that is a member and may delegate
+        var team = settings.Teams.Single();
+        settings.SelectedTeam = team;
+        team.Coordinator = team.Candidates.First(c => c.Name == "QA & Regression");
+        await settings.SaveTeamCommand.ExecuteAsync(null);
+        Assert.Contains("Delegation", team.Validation);
+        Assert.Equal("agent_recomp_coordinator", (await s.Agents.GetTeamAsync(team.Id))!.CoordinatorAgentId);
+
+        // export -> import creates independent copies and rejects garbage
+        var json = RolesExchange.Export(await s.Agents.ListAgentsAsync(), await s.Agents.ListTeamsAsync());
+        Assert.DoesNotContain("strict", json);                                          // project overrides are not exported
+        var imported = RolesExchange.Import(json, ["claude", "codex"], keepIds: false);
+        Assert.Empty(imported.Errors); Assert.Equal(6, imported.Agents.Count);
+        var importedTeam = Assert.Single(imported.Teams);
+        Assert.Null(importedTeam.Validate(imported.Agents));
+        Assert.DoesNotContain(imported.Agents, a => a.Id.StartsWith("agent_recomp"));
+        Assert.NotEmpty(RolesExchange.Import("{\"format\":\"something else\"}", ["claude"], false).Errors);
+        Assert.NotEmpty(RolesExchange.Import("not json", ["claude"], false).Errors);
+        var unknownProvider = RolesExchange.Import(json, ["claude"], false);
+        Assert.NotEmpty(unknownProvider.Errors); Assert.Empty(unknownProvider.Teams);
+
+        // settings are persisted and applied to the live options
+        settings.GlobalConcurrency = 2; settings.MaxAttempts = 5; settings.Theme = "Light"; settings.ToastSeconds = 4;
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        var options = shell.Sp.GetRequiredService<OrchestrationOptions>();
+        Assert.Equal(2, options.GlobalConcurrency); Assert.Equal(5, options.DefaultBudget.MaxAttemptsPerTask);
+        Assert.Equal("Light", s.Settings.Current.Theme);
+        Assert.DoesNotContain("token", (await shell.Sp.GetRequiredService<ISettingsStore>().GetAsync("app.settings"))!.ToLowerInvariant());   // no credentials in settings
+        window.Close();
+    });
+}
+
+/// <summary>UI-free tests of the desktop services.</summary>
+public class DesktopServiceTests
+{
+    private sealed class FixedClock : IClock { public DateTimeOffset UtcNow { get; set; } = new(2026, 1, 1, 12, 0, 0, TimeSpan.Zero); }
+
+    [Fact]
+    public void Notification_flood_costs_one_ui_callback_and_is_deduplicated_with_counts()
+    {
+        var pump = new ManualUiPump(); var clock = new FixedClock();
+        var n = new NotificationService(pump, clock);
+        for (var i = 0; i < 10000; i++) n.Notify(NotificationSeverity.Error, "Worker crashed", "exit code 1", "codex");
+        Assert.Equal(1, pump.Posted);                   // 10,000 producers calls -> a single queued UI action
+        Assert.Empty(n.Center);                         // nothing touched UI collections on the producer side
+        pump.Flush();
+        var item = Assert.Single(n.Center);
+        Assert.Equal(10000, item.Count); Assert.Equal("×10,000", item.CountText);
+        Assert.Single(n.Toasts);
+        // more of the same while the toast is visible only updates the count
+        n.Notify(NotificationSeverity.Error, "Worker crashed", "exit code 1", "codex"); pump.Flush();
+        Assert.Equal(10001, Assert.Single(n.Center).Count); Assert.Single(n.Toasts);
+
+        for (var i = 0; i < 10; i++) n.Notify(NotificationSeverity.Warning, "Warning " + i);
+        n.Notify(NotificationSeverity.Info, "FYI");
+        pump.Flush();
+        Assert.Equal(NotificationService.MaxToasts, n.Toasts.Count);      // never more than three
+        Assert.DoesNotContain(n.Toasts, t => t.IsInfo);                   // below the toast threshold: centre only
+        Assert.Equal(12, n.Center.Count);
+        Assert.Equal(1, n.ErrorCount); Assert.Equal(10, n.WarningCount);
+
+        // a storm of distinct notifications is bounded too
+        for (var i = 0; i < 5000; i++) n.Notify(NotificationSeverity.Error, "Distinct " + i);
+        pump.Flush();
+        Assert.True(n.Center.Count <= NotificationService.MaxCenterItems);
+        Assert.Contains(n.Center, i => i.Title == "More notifications were suppressed" && i.Count >= 4500);
+        // a notification that is already listed keeps merging into its own entry even during a storm of new ones
+        for (var i = 0; i < 2000; i++) { n.Notify(NotificationSeverity.Error, "Other " + i); if (i % 100 == 0) n.Notify(NotificationSeverity.Error, "Worker crashed", "exit code 1", "codex"); }
+        pump.Flush();
+        Assert.Equal(10021, n.Center.Single(i => i.Title == "Worker crashed").Count);
+        Assert.Equal(NotificationService.MaxToasts, n.Toasts.Count);
+
+        // toasts are dismissible one by one and expire; the centre keeps the entries
+        var first = n.Toasts[0];
+        n.DismissToast(first);
+        Assert.DoesNotContain(first, n.Toasts); Assert.Contains(first, n.Center);
+        clock.UtcNow = clock.UtcNow.AddMinutes(10);
+        n.ExpireToasts();
+        Assert.Empty(n.Toasts); Assert.NotEmpty(n.Center);
+        n.DismissAll();
+        Assert.Empty(n.Center); Assert.Equal(0, n.TotalCount);
+    }
+
+    [Fact]
+    public void Coalescing_buffer_batches_and_bounds_pending_items()
+    {
+        var pump = new ManualUiPump(); var batches = new List<int>();
+        var buffer = new CoalescingBuffer<int>(pump, b => batches.Add(b.Count), maxPending: 1000);
+        Parallel.For(0, 800, i => buffer.Add(i));
+        Assert.Equal(1, pump.Posted);
+        pump.Flush();
+        Assert.Equal([800], batches);
+        for (var i = 0; i < 5000; i++) buffer.Add(i);
+        pump.Flush();
+        Assert.True(batches[1] <= 1000);
+        Assert.Equal(5000 - batches[1], buffer.Dropped);
+    }
+
+    [Fact]
+    public void Code_highlighter_classifies_tokens_and_preserves_the_text()
+    {
+        const string rust = "// entry\nfn main() {\n    let s: String = \"a \\\"q\\\" b\".to_string(); // c\n    let n = 0x1F + 42; let c = 'x'; let r: &'static str = \"z\";\n    /* block\n comment */ Vec::new()\n}";
+        var tokens = CodeHighlighter.Tokenize(rust, "rust");
+        Assert.Equal(rust, string.Concat(tokens.Select(t => t.Text)));     // lossless
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.Comment, Text: "// entry" });
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.Keyword, Text: "fn" });
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.String, Text: "\"a \\\"q\\\" b\"" });
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.Number, Text: "0x1F" });
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.String, Text: "'x'" });
+        Assert.DoesNotContain(tokens, t => t.Kind == TokenKind.String && t.Text.StartsWith("'static"));   // lifetimes are not strings
+        Assert.Contains(tokens, t => t is { Kind: TokenKind.Type, Text: "Vec" });
+        Assert.Contains(tokens, t => t.Kind == TokenKind.Comment && t.Text.StartsWith("/* block"));
+        Assert.Single(CodeHighlighter.Tokenize("anything <at> all", "klingon"));
+        Assert.Empty(CodeHighlighter.Tokenize("", "rust"));
+        const string py = "def f(x):\n    '''doc'''\n    return x # c";
+        Assert.Equal(py, string.Concat(CodeHighlighter.Tokenize(py, "python").Select(t => t.Text)));
+        const string unterminated = "let s = \"never closed\nlet t = 1; /* open";
+        Assert.Equal(unterminated, string.Concat(CodeHighlighter.Tokenize(unterminated, "rust").Select(t => t.Text)));
+    }
+
+    [Fact]
+    public void Settings_are_sanitised()
+    {
+        var s = SettingsService.Sanitize(new AppSettings { ClaudePath = "  ", GlobalConcurrency = 0, PerProviderConcurrency = 999, Theme = "Neon", ToastSeconds = 0, Budget = new WorkflowBudget { MaxAttemptsPerTask = 0, TaskTimeoutMinutes = -5 } });
+        Assert.Equal("claude", s.ClaudePath); Assert.Equal(1, s.GlobalConcurrency); Assert.Equal(32, s.PerProviderConcurrency); Assert.Equal("Dark", s.Theme);
+        Assert.Equal(2, s.ToastSeconds); Assert.Equal(1, s.Budget.MaxAttemptsPerTask); Assert.Equal(1, s.Budget.TaskTimeoutMinutes);
+    }
+
+    [Fact]
+    public void Session_export_contains_the_conversation()
+    {
+        var session = new AgentSessionRecord { Id = "s", ProjectId = "p", AgentId = "a", ProviderId = "claude", Kind = SessionKind.Coordinator, Title = "Port level loader", Model = "opus", Effort = "high", CreatedAt = DateTimeOffset.UnixEpoch };
+        var messages = new[] { new ChatMessage { Id = "1", SessionId = "s", Role = MessageRole.User, Text = "hello" }, new ChatMessage { Id = "2", SessionId = "s", Role = MessageRole.Assistant, Text = "**hi**" }, new ChatMessage { Id = "3", SessionId = "s", Role = MessageRole.Tool, Kind = "tool_call", Text = "Read" } };
+        var md = SessionExporter.ToMarkdown(session, "Coordinator", "Game", messages);
+        Assert.Contains("# Port level loader", md); Assert.Contains("## User", md); Assert.Contains("**hi**", md); Assert.Contains("(tool_call)", md); Assert.Contains("claude, opus, effort high", md);
+        var json = JsonNode.Parse(SessionExporter.ToJson(session, messages))!;
+        Assert.Equal("agentworkspace.session/v1", json["format"]!.GetValue<string>()); Assert.Equal(3, json["messages"]!.AsArray().Count);
+    }
+}
+
+[Collection("ui")]
+public class MarkdownViewTests(HeadlessFixture ui)
+{
+    [Fact]
+    public Task Markdown_is_rendered_with_native_controls_and_updates_incrementally() => ui.Run(async () =>
+    {
+        var view = new MarkdownView();
+        var window = new Window { Width = 700, Height = 600, Content = new ScrollViewer { Content = view, Padding = new Thickness(12) } };
+        window.Show();
+        const string part1 = "# Title\n\nA paragraph with **bold**, *italic*, `code`, ~~gone~~ and a [link](https://example.com).\n\n- one\n- [x] done\n\n> quoted\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n";
+        view.Text = part1 + "```rust\nfn main() {";
+        await Task.Delay(50);
+        Assert.Equal(6, view.Children.Count);
+        Assert.IsType<SelectableTextBlock>(view.Children[0]);
+        var paragraph = Assert.IsType<SelectableTextBlock>(view.Children[1]);
+        Assert.Equal("A paragraph with bold, italic, code, gone and a link.", string.Concat(paragraph.Inlines!.OfType<Avalonia.Controls.Documents.Run>().Select(r => r.Text)));
+        Assert.Contains(paragraph.Inlines!.OfType<Avalonia.Controls.Documents.Run>(), r => r.Text == "bold" && r.FontWeight == Avalonia.Media.FontWeight.SemiBold);
+        Assert.Contains(paragraph.Inlines!.OfType<Avalonia.Controls.Documents.Run>(), r => r.Text == "code" && r.FontFamily == MarkdownView.Mono);
+        Assert.IsType<Grid>(view.Children[2]);                                   // list
+        Assert.IsType<ScrollViewer>(view.Children[4]);                           // table
+        Assert.Equal("code", Assert.IsType<Border>(view.Children[5]).Tag);        // open code fence while streaming
+        Assert.DoesNotContain(view.GetVisualDescendants(), v => v.GetType().Name.Contains("Web") || v.GetType().Name.Contains("Html"));
+        var built = view.BuiltBlocks;
+        var firstBlock = view.Children[0];
+        view.Text = part1 + "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n";
+        await Task.Delay(50);
+        Assert.Equal(built + 1, view.BuiltBlocks);
+        Assert.Same(firstBlock, view.Children[0]);
+        var code = view.Children[5].GetVisualDescendants().OfType<SelectableTextBlock>().Single();
+        Assert.Contains(code.Inlines!.OfType<Avalonia.Controls.Documents.Run>(), r => r.Text == "fn" && r.Foreground != null);
+        HeadlessFixture.Shot(window, "markdown");
+
+        // hostile / odd input renders as text and never throws
+        view.Text = "<script>alert(1)</script>\n\n<b>raw html</b> &amp; entity\n\n![img](http://example.com/x.png)\n\n" + new string('*', 5000) + "\n\n```\nunterminated";
+        await Task.Delay(50);
+        Assert.NotEmpty(view.Children);
+        view.Text = "";
+        Assert.Empty(view.Children);
+        window.Close();
+    });
+}

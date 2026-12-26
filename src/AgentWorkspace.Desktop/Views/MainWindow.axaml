@@ -1,0 +1,520 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AgentWorkspace.Desktop.ViewModels"
+        xmlns:svc="using:AgentWorkspace.Desktop.Services"
+        xmlns:views="using:AgentWorkspace.Desktop.Views"
+        xmlns:md="using:AgentWorkspace.Desktop.Markdown"
+        xmlns:infra="using:AgentWorkspace.Infrastructure"
+        xmlns:core="using:AgentWorkspace.Core.Domain"
+        x:Class="AgentWorkspace.Desktop.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="Agent Workspace" Width="1560" Height="940" MinWidth="980" MinHeight="620">
+  <Window.KeyBindings>
+    <KeyBinding Gesture="Ctrl+O" Command="{Binding AddProjectCommand}" />
+    <KeyBinding Gesture="Ctrl+N" Command="{Binding NewCoordinatorSessionCommand}" />
+    <KeyBinding Gesture="Ctrl+W" Command="{Binding CloseCurrentChatCommand}" />
+    <KeyBinding Gesture="Ctrl+B" Command="{Binding ToggleLeftCommand}" />
+    <KeyBinding Gesture="Ctrl+J" Command="{Binding ToggleBottomCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+B" Command="{Binding ToggleRightCommand}" />
+    <KeyBinding Gesture="Ctrl+OemComma" Command="{Binding OpenSettingsCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+N" Command="{Binding ToggleNotificationCenterCommand}" />
+    <KeyBinding Gesture="Ctrl+Shift+P" Command="{Binding TogglePauseCommand}" />
+    <KeyBinding Gesture="F5" Command="{Binding Git.RefreshCommand}" />
+  </Window.KeyBindings>
+
+  <Grid RowDefinitions="Auto,*,Auto,Auto">
+    <!-- ============================== toolbar -->
+    <Border Grid.Row="0" Classes="panel" BorderThickness="0,0,0,1" Padding="8,4">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="4">
+          <Button Classes="subtle" Content="Open project…" Command="{Binding AddProjectCommand}" ToolTip.Tip="Open an existing directory as a project (Ctrl+O). Nothing is copied." />
+          <Button Classes="subtle" Content="New coordinator session" Command="{Binding NewCoordinatorSessionCommand}" IsEnabled="{Binding HasProject}" ToolTip.Tip="Ctrl+N" />
+          <ToggleButton Classes="subtle" Content="Pause dispatch" IsChecked="{Binding SchedulerPaused, Mode=OneWay}" Command="{Binding TogglePauseCommand}" ToolTip.Tip="Stop dispatching queued tasks. Running turns continue (Ctrl+Shift+P)." />
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2">
+          <ToggleButton Classes="subtle" Content="Explorer" IsChecked="{Binding ShowLeft}" ToolTip.Tip="Ctrl+B" />
+          <ToggleButton Classes="subtle" Content="Monitor" IsChecked="{Binding ShowRight}" ToolTip.Tip="Ctrl+Shift+B" />
+          <ToggleButton Classes="subtle" Content="Panel" IsChecked="{Binding ShowBottom}" ToolTip.Tip="Ctrl+J" />
+          <Button Classes="subtle" Command="{Binding ToggleNotificationCenterCommand}" ToolTip.Tip="Notification centre (Ctrl+Shift+N)">
+            <StackPanel Orientation="Horizontal" Spacing="5">
+              <TextBlock Text="Notifications" />
+              <TextBlock Text="{Binding Notifications.TotalCount}" Classes="dim" IsVisible="{Binding Notifications.HasItems}" />
+            </StackPanel>
+          </Button>
+          <Button Classes="subtle" Content="Settings" Command="{Binding OpenSettingsCommand}" ToolTip.Tip="Ctrl+," />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- ============================== body -->
+    <Grid Grid.Row="1" Name="Body" ColumnDefinitions="290,4,*,4,380">
+      <!-- left: explorer -->
+      <Border Grid.Column="0" Name="LeftPane" Classes="panel" BorderThickness="0">
+        <TabControl Classes="compact" SelectedIndex="{Binding LeftTabIndex}" Padding="0">
+          <TabItem Header="Projects">
+            <Grid RowDefinitions="*,Auto">
+              <ListBox ItemsSource="{Binding Projects}" SelectedItem="{Binding SelectedProject}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:ProjectItemViewModel">
+                    <StackPanel>
+                      <TextBlock Text="{Binding GroupName}" Classes="section" IsVisible="{Binding ShowGroupHeader}" />
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding Path}" Classes="dim small" TextTrimming="PathSegmentEllipsis" ToolTip.Tip="{Binding Path}" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <Expander Grid.Row="1" Header="Project settings" HorizontalAlignment="Stretch" IsVisible="{Binding HasProject}" Padding="10,6">
+                <ScrollViewer MaxHeight="430">
+                  <StackPanel Spacing="4">
+                    <TextBlock Text="NAME" Classes="section" />
+                    <TextBox Text="{Binding EditName}" />
+                    <TextBlock Text="GROUP" Classes="section" />
+                    <TextBox Text="{Binding EditGroup}" PlaceholderText="e.g. Recomp games" />
+                    <TextBlock Text="TEAM" Classes="section" />
+                    <ComboBox ItemsSource="{Binding Teams}" SelectedItem="{Binding EditTeam}" HorizontalAlignment="Stretch">
+                      <ComboBox.ItemTemplate>
+                        <DataTemplate x:DataType="core:TeamDefinition">
+                          <TextBlock Text="{Binding Name}" />
+                        </DataTemplate>
+                      </ComboBox.ItemTemplate>
+                    </ComboBox>
+                    <TextBlock Text="ADDITIONAL DIRECTORIES" Classes="section" />
+                    <ItemsControl ItemsSource="{Binding EditDirectories}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="x:String">
+                          <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="{Binding}" Classes="small" TextTrimming="PathSegmentEllipsis" VerticalAlignment="Center" ToolTip.Tip="{Binding}" />
+                            <Button Grid.Column="1" Classes="subtle" Content="Remove" Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).RemoveDirectoryCommand}" CommandParameter="{Binding}" />
+                          </Grid>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <Button Content="Add directory…" Command="{Binding AddDirectoryCommand}" />
+                    <TextBlock Text="PROJECT INSTRUCTIONS FOR AGENTS" Classes="section" />
+                    <TextBox Text="{Binding EditInstructions}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="70" MaxHeight="160" />
+                    <TextBlock Text="DISCOVERED INSTRUCTION FILES (READ-ONLY)" Classes="section" />
+                    <ItemsControl ItemsSource="{Binding InstructionFiles}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="infra:InstructionFile">
+                          <TextBlock Text="{Binding Path}" Classes="dim small" TextTrimming="PathSegmentEllipsis" ToolTip.Tip="{Binding Path}" />
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,8,0,0">
+                      <Button Classes="accent" Content="Save" Command="{Binding SaveProjectCommand}" />
+                      <Button Content="Remove from list…" Command="{Binding RemoveProjectCommand}" ToolTip.Tip="Removes the entry only. The directory is not modified." />
+                    </StackPanel>
+                  </StackPanel>
+                </ScrollViewer>
+              </Expander>
+            </Grid>
+          </TabItem>
+          <TabItem Header="Sessions">
+            <Grid RowDefinitions="Auto,*">
+              <Button Content="New coordinator session" Margin="8" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Command="{Binding NewCoordinatorSessionCommand}" IsEnabled="{Binding HasProject}" />
+              <ListBox Grid.Row="1" ItemsSource="{Binding Sessions}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:SessionItemViewModel">
+                    <Grid ColumnDefinitions="Auto,*,Auto">
+                      <Ellipse Classes="dot" Classes.running="{Binding IsBusy}" Margin="0,0,8,0" />
+                      <StackPanel Grid.Column="1">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Subtitle}" Classes="dim small" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                      <Button Grid.Column="2" Classes="subtle" Content="Open" Command="{Binding OpenCommand}" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </Grid>
+          </TabItem>
+          <TabItem Header="Team">
+            <Grid RowDefinitions="Auto,*">
+              <TextBlock Text="{Binding TeamName}" FontWeight="SemiBold" Margin="10,8" />
+              <ScrollViewer Grid.Row="1">
+                <ItemsControl ItemsSource="{Binding TeamAgents}" Margin="8,0">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:AgentItemViewModel">
+                      <Border Classes="card" Margin="0,0,0,6">
+                        <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto">
+                          <Ellipse Classes="dot" Classes.running="{Binding IsActive}" Margin="0,0,8,0" />
+                          <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                          <Button Grid.Column="2" Grid.RowSpan="2" Classes="subtle" Content="Chat" Command="{Binding StartChatCommand}" ToolTip.Tip="Start a direct session with this agent. Writes and commands always ask for approval in direct sessions." />
+                          <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="{Binding Role}" Classes="small" />
+                            <TextBlock Text="{Binding ActiveText}" Classes="info small" />
+                            <TextBlock Text="project override" Classes="warning small" IsVisible="{Binding IsOverridden}" />
+                          </StackPanel>
+                          <StackPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2">
+                            <TextBlock Text="{Binding ProviderText}" Classes="dim small" TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding PermissionText}" Classes="dim small" TextWrapping="Wrap" />
+                          </StackPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+            </Grid>
+          </TabItem>
+        </TabControl>
+      </Border>
+      <GridSplitter Grid.Column="1" Name="LeftSplitter" ResizeDirection="Columns" />
+
+      <!-- centre: chats + bottom panel -->
+      <Grid Grid.Column="2" Name="Center" RowDefinitions="*,4,230">
+        <Panel Grid.Row="0">
+          <TabControl Classes="compact" ItemsSource="{Binding Chats}" SelectedItem="{Binding SelectedChat}" Padding="0" IsVisible="{Binding HasChat}">
+            <TabControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:ChatViewModel">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <Ellipse Classes="dot" Classes.running="{Binding IsBusy}" />
+                  <TextBlock Text="{Binding Title}" MaxWidth="220" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                  <Button Classes="subtle" Content="✕" Padding="4,0" FontSize="11" Command="{Binding CloseCommand}" ToolTip.Tip="Close tab (Ctrl+W). The session keeps running and stays in the session list." />
+                </StackPanel>
+              </DataTemplate>
+            </TabControl.ItemTemplate>
+            <TabControl.ContentTemplate>
+              <DataTemplate x:DataType="vm:ChatViewModel">
+                <views:ChatView />
+              </DataTemplate>
+            </TabControl.ContentTemplate>
+          </TabControl>
+          <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" IsVisible="{Binding !HasChat}" MaxWidth="520">
+            <TextBlock Text="Agent Workspace" FontSize="22" FontWeight="SemiBold" HorizontalAlignment="Center" />
+            <TextBlock Text="{Binding StartupText}" Classes="dim" HorizontalAlignment="Center" IsVisible="{Binding IsStarting}" TextWrapping="Wrap" />
+            <TextBlock Classes="dim" TextWrapping="Wrap" TextAlignment="Center" IsVisible="{Binding !IsStarting}"
+                       Text="Open an existing project directory, then start a coordinator session. The coordinator plans, delegates to the team's workers through the orchestration backend and continues automatically when results arrive." />
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" IsVisible="{Binding !IsStarting}">
+              <Button Content="Open project…" Command="{Binding AddProjectCommand}" />
+              <Button Classes="accent" Content="New coordinator session" Command="{Binding NewCoordinatorSessionCommand}" IsEnabled="{Binding HasProject}" />
+            </StackPanel>
+          </StackPanel>
+        </Panel>
+        <GridSplitter Grid.Row="1" Name="BottomSplitter" ResizeDirection="Rows" />
+        <Border Grid.Row="2" Name="BottomPane" Classes="panel" BorderThickness="0">
+          <TabControl Classes="compact" SelectedIndex="{Binding BottomTabIndex}" Padding="0">
+            <TabItem Header="Output">
+              <Grid RowDefinitions="Auto,*">
+                <StackPanel Orientation="Horizontal" Spacing="10" Margin="8,2">
+                  <Button Classes="subtle" Content="Clear" Command="{Binding Output.ClearCommand}" />
+                  <TextBlock Classes="dim small" VerticalAlignment="Center" Text="{Binding Output.Lines.Count, StringFormat='{}{0:N0} lines (bounded buffer)'}" />
+                  <TextBlock Classes="dim small" VerticalAlignment="Center" Text="{Binding Output.DroppedLines, StringFormat='{}{0:N0} older lines dropped'}" />
+                </StackPanel>
+                <ListBox Grid.Row="1" Name="OutputList" Classes="log" ItemsSource="{Binding Output.Lines}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:OutputLine">
+                      <StackPanel Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{Binding Time}" Classes="dim mono" />
+                        <TextBlock Text="{Binding Source}" Classes="dim mono" />
+                        <TextBlock Text="{Binding Text}" Classes="mono" Classes.error="{Binding IsError}" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+            </TabItem>
+            <TabItem>
+              <TabItem.Header>
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <TextBlock Text="Problems" />
+                  <TextBlock Text="{Binding Notifications.ErrorCount}" Classes="error" />
+                  <TextBlock Text="{Binding Notifications.WarningCount}" Classes="warning" />
+                </StackPanel>
+              </TabItem.Header>
+              <Grid RowDefinitions="Auto,*">
+                <StackPanel Orientation="Horizontal" Spacing="10" Margin="8,2">
+                  <Button Classes="subtle" Content="Dismiss all" Command="{Binding DismissAllNotificationsCommand}" />
+                  <TextBlock Classes="dim small" VerticalAlignment="Center" Text="Identical problems are merged and counted." />
+                </StackPanel>
+                <ListBox Grid.Row="1" ItemsSource="{Binding Notifications.Center}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="svc:NotificationItem">
+                      <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto">
+                        <TextBlock Text="{Binding Glyph}" Classes.error="{Binding IsError}" Classes.warning="{Binding IsWarning}" Classes.info="{Binding IsInfo}" Margin="0,0,8,0" />
+                        <TextBlock Grid.Column="1" Text="{Binding Title}" FontWeight="SemiBold" Margin="0,0,10,0" />
+                        <TextBlock Grid.Column="2" Text="{Binding Detail}" Classes="dim" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Detail}" />
+                        <TextBlock Grid.Column="3" Text="{Binding CountText}" FontWeight="SemiBold" Margin="8,0" />
+                        <TextBlock Grid.Column="4" Text="{Binding TimeText}" Classes="dim small" VerticalAlignment="Center" Margin="8,0" />
+                        <Button Grid.Column="5" Classes="subtle" Content="Dismiss" Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).DismissNotificationCommand}" CommandParameter="{Binding}" />
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+            </TabItem>
+            <TabItem>
+              <TabItem.Header>
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <TextBlock Text="Git changes" />
+                  <TextBlock Text="{Binding Git.ChangeCount}" Classes="dim" />
+                </StackPanel>
+              </TabItem.Header>
+              <Grid ColumnDefinitions="340,4,*">
+                <Grid RowDefinitions="Auto,Auto,*">
+                  <Grid ColumnDefinitions="*,Auto" Margin="8,4">
+                    <ComboBox ItemsSource="{Binding Git.Directories}" SelectedItem="{Binding Git.Directory}" HorizontalAlignment="Stretch" />
+                    <Button Grid.Column="1" Classes="subtle" Content="Refresh" Command="{Binding Git.RefreshCommand}" ToolTip.Tip="F5. Read-only: git status and git diff." />
+                  </Grid>
+                  <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="10" Margin="10,0,8,4">
+                    <TextBlock Text="{Binding Git.Branch}" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding Git.Status}" Classes="dim" />
+                  </StackPanel>
+                  <ListBox Grid.Row="2" ItemsSource="{Binding Git.Changes}" SelectedItem="{Binding Git.Selected}">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:DataType="infra:GitFileChange">
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                          <TextBlock Text="{Binding Status}" Classes="mono warning" MinWidth="22" />
+                          <TextBlock Text="{Binding Path}" TextTrimming="PathSegmentEllipsis" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                </Grid>
+                <GridSplitter Grid.Column="1" ResizeDirection="Columns" />
+                <ListBox Grid.Column="2" Classes="log" ItemsSource="{Binding Git.Diff}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="vm:DiffLine">
+                      <Border Classes="diff" Classes.added="{Binding IsAdded}" Classes.removed="{Binding IsRemoved}">
+                        <TextBlock Text="{Binding Text}" Classes="mono" Classes.dim="{Binding IsHeader}" />
+                      </Border>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+            </TabItem>
+            <TabItem Header="{Binding Approvals.Header}">
+              <ScrollViewer>
+                <StackPanel Margin="10,6" Spacing="6">
+                  <TextBlock Classes="dim" Text="No approval or question is waiting. Requests stay here until you decide; they never time out into a default answer." IsVisible="{Binding !Approvals.HasPending}" />
+                  <ItemsControl ItemsSource="{Binding Approvals.Questions}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:QuestionItemViewModel">
+                        <Border Classes="card" Margin="0,0,0,6">
+                          <StackPanel Spacing="6">
+                            <TextBlock Text="Question from the coordinator" FontWeight="SemiBold" />
+                            <SelectableTextBlock Text="{Binding Question}" TextWrapping="Wrap" />
+                            <ItemsControl ItemsSource="{Binding Options}">
+                              <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                  <WrapPanel />
+                                </ItemsPanelTemplate>
+                              </ItemsControl.ItemsPanel>
+                              <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="x:String">
+                                  <Button Content="{Binding}" Margin="0,0,6,4" Command="{Binding $parent[ItemsControl].((vm:QuestionItemViewModel)DataContext).SubmitCommand}" CommandParameter="{Binding}" />
+                                </DataTemplate>
+                              </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <Grid ColumnDefinitions="*,Auto,Auto">
+                              <TextBox Text="{Binding Answer}" PlaceholderText="Type an answer…" />
+                              <Button Grid.Column="1" Content="Answer" Margin="6,0,0,0" Command="{Binding SubmitCommand}" />
+                              <Button Grid.Column="2" Classes="subtle" Content="Dismiss" Command="{Binding DismissCommand}" />
+                            </Grid>
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <ItemsControl ItemsSource="{Binding Approvals.Pending}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:ApprovalItemViewModel">
+                        <Border Classes="card" Margin="0,0,0,6">
+                          <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
+                            <StackPanel Spacing="2">
+                              <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="{Binding Agent}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding Category}" Classes="warning" />
+                                <TextBlock Text="{Binding Tool}" Classes="mono" />
+                                <TextBlock Text="{Binding TimeText}" Classes="dim small" VerticalAlignment="Center" />
+                              </StackPanel>
+                              <SelectableTextBlock Text="{Binding Summary}" Classes="mono" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                              <Button Classes="accent" Content="Allow" Command="{Binding AllowCommand}" />
+                              <Button Content="Deny" Command="{Binding DenyCommand}" />
+                            </StackPanel>
+                            <Expander Grid.Row="1" Grid.ColumnSpan="2" Header="Request details" HorizontalAlignment="Stretch" Margin="0,4,0,0">
+                              <SelectableTextBlock Text="{Binding Detail}" Classes="mono" TextWrapping="Wrap" />
+                            </Expander>
+                          </Grid>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="RECENT DECISIONS" Classes="section" />
+                  <ItemsControl ItemsSource="{Binding Approvals.History}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:ApprovalItemViewModel">
+                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,1">
+                          <TextBlock Text="{Binding TimeText}" Classes="dim small" />
+                          <TextBlock Text="{Binding StateText}" Classes="small" FontWeight="SemiBold" MinWidth="60" />
+                          <TextBlock Text="{Binding Agent}" Classes="small" />
+                          <TextBlock Text="{Binding Tool}" Classes="mono small" />
+                          <TextBlock Text="{Binding Summary}" Classes="dim small" TextTrimming="CharacterEllipsis" MaxWidth="700" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </ScrollViewer>
+            </TabItem>
+          </TabControl>
+        </Border>
+      </Grid>
+      <GridSplitter Grid.Column="3" Name="RightSplitter" ResizeDirection="Columns" />
+
+      <!-- right: monitor -->
+      <Border Grid.Column="4" Name="RightPane" Classes="panel" BorderThickness="0">
+        <TabControl Classes="compact" SelectedIndex="{Binding RightTabIndex}" Padding="0">
+          <TabItem Header="Activity">
+            <Grid RowDefinitions="Auto,*">
+              <StackPanel Orientation="Horizontal" Spacing="10" Margin="8,2">
+                <Button Classes="subtle" Content="Clear" Command="{Binding ClearActivityCommand}" />
+                <TextBlock Classes="dim small" VerticalAlignment="Center" Text="As reported by providers; nothing is inferred." />
+              </StackPanel>
+              <ListBox Grid.Row="1" ItemsSource="{Binding Activity.Items}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:ActivityItem">
+                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto">
+                      <TextBlock Text="{Binding TimeText}" Classes="dim small" Margin="0,0,8,0" />
+                      <TextBlock Grid.Column="1" Text="{Binding Source}" Classes="small" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding Text}" Classes="small" Classes.error="{Binding IsError}" TextWrapping="Wrap" MaxLines="3" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </Grid>
+          </TabItem>
+          <TabItem Header="Tasks">
+            <Grid RowDefinitions="Auto,*,4,*">
+              <WrapPanel Margin="10,6">
+                <TextBlock Classes="info" Margin="0,0,12,0" Text="{Binding Tasks.Running, StringFormat='{}{0} running'}" />
+                <TextBlock Margin="0,0,12,0" Text="{Binding Tasks.Queued, StringFormat='{}{0} queued'}" />
+                <TextBlock Margin="0,0,12,0" Text="{Binding Tasks.Waiting, StringFormat='{}{0} waiting'}" />
+                <TextBlock Classes="success" Margin="0,0,12,0" Text="{Binding Tasks.Completed, StringFormat='{}{0} completed'}" />
+                <TextBlock Classes="error" Margin="0,0,12,0" Text="{Binding Tasks.Failed, StringFormat='{}{0} failed/cancelled'}" />
+                <TextBlock Classes="warning" Text="{Binding Tasks.NeedDecision, StringFormat='{}{0} need a decision'}" />
+              </WrapPanel>
+              <ListBox Grid.Row="1" ItemsSource="{Binding Tasks.Items}" SelectedItem="{Binding Tasks.Selected}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TaskItemViewModel">
+                    <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+                      <Ellipse Classes="dot" Classes.running="{Binding IsRunning}" Classes.done="{Binding IsDone}" Classes.failed="{Binding IsFailed}" Margin="0,0,8,0" />
+                      <TextBlock Grid.Column="1" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Column="2" Text="{Binding StateText}" Classes="small" Classes.warning="{Binding NeedsDecision}" Margin="8,0,0,0" />
+                      <StackPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="8">
+                        <TextBlock Text="{Binding AgentName}" Classes="dim small" />
+                        <TextBlock Text="{Binding Meta}" Classes="dim small" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <GridSplitter Grid.Row="2" ResizeDirection="Rows" />
+              <Grid Grid.Row="3" RowDefinitions="Auto,*">
+                <WrapPanel Margin="8,4" IsVisible="{Binding Tasks.HasSelection}">
+                  <Button Classes="subtle" Content="Cancel" Command="{Binding Tasks.CancelCommand}" IsVisible="{Binding Tasks.CanCancel}" />
+                  <Button Classes="subtle" Content="Interrupt" Command="{Binding Tasks.InterruptCommand}" IsVisible="{Binding Tasks.CanInterrupt}" />
+                  <Button Classes="subtle" Content="Hold" Command="{Binding Tasks.HoldCommand}" IsVisible="{Binding Tasks.CanHold}" />
+                  <Button Classes="subtle" Content="Release" Command="{Binding Tasks.ReleaseCommand}" IsVisible="{Binding Tasks.CanRelease}" />
+                  <Button Classes="subtle" Content="Retry" Command="{Binding Tasks.RetryCommand}" IsVisible="{Binding Tasks.CanRetry}" />
+                  <Button Classes="subtle" Content="Retry as new attempt" Command="{Binding Tasks.ResolveRetryCommand}" IsVisible="{Binding Tasks.CanResolve}" />
+                  <Button Classes="subtle" Content="Mark completed" Command="{Binding Tasks.ResolveCompletedCommand}" IsVisible="{Binding Tasks.CanResolve}" />
+                  <Button Classes="subtle" Content="Mark failed" Command="{Binding Tasks.ResolveFailedCommand}" IsVisible="{Binding Tasks.CanResolve}" />
+                  <Button Classes="subtle" Content="Cancel task" Command="{Binding Tasks.ResolveCancelCommand}" IsVisible="{Binding Tasks.CanResolve}" />
+                  <Button Classes="subtle" Content="Worker chat" Command="{Binding Tasks.OpenWorkerCommand}" IsVisible="{Binding Tasks.HasWorkerSession}" />
+                </WrapPanel>
+                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                  <Panel Margin="12,4,14,12">
+                    <md:MarkdownView Text="{Binding Tasks.Detail}" />
+                    <TextBlock Classes="dim" Text="Select a task to see its instructions, attempts, state history and result." IsVisible="{Binding !Tasks.HasSelection}" TextWrapping="Wrap" />
+                  </Panel>
+                </ScrollViewer>
+              </Grid>
+            </Grid>
+          </TabItem>
+        </TabControl>
+      </Border>
+
+      <!-- notification centre: opened by the user, persistent list, dismiss-all -->
+      <Border Grid.Column="2" Grid.ColumnSpan="3" Classes="panel" BorderThickness="1,0,0,1" Width="460" HorizontalAlignment="Right" VerticalAlignment="Top" MaxHeight="620"
+              BoxShadow="0 6 24 0 #50000000" IsVisible="{Binding IsNotificationCenterOpen}">
+        <Grid RowDefinitions="Auto,*">
+          <Grid ColumnDefinitions="*,Auto,Auto" Margin="12,8">
+            <TextBlock Text="Notifications" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <Button Grid.Column="1" Classes="subtle" Content="Dismiss all" Command="{Binding DismissAllNotificationsCommand}" />
+            <Button Grid.Column="2" Classes="subtle" Content="Close" Command="{Binding ToggleNotificationCenterCommand}" />
+          </Grid>
+          <ListBox Grid.Row="1" ItemsSource="{Binding Notifications.Center}" MinHeight="80">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="svc:NotificationItem">
+                <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+                  <TextBlock Text="{Binding Glyph}" Classes.error="{Binding IsError}" Classes.warning="{Binding IsWarning}" Classes.info="{Binding IsInfo}" Margin="0,0,8,0" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="280" />
+                    <TextBlock Text="{Binding CountText}" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding TimeText}" Classes="dim small" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <Button Grid.Column="2" Classes="subtle" Content="✕" Padding="5,0" Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).DismissNotificationCommand}" CommandParameter="{Binding}" />
+                  <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding Detail}" Classes="dim small" TextWrapping="Wrap" MaxLines="4" IsVisible="{Binding HasDetail}" />
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- ============================== toast strip: own row, at most three, never overlays content -->
+    <ItemsControl Grid.Row="2" Name="ToastStrip" ItemsSource="{Binding Notifications.Toasts}" Margin="8,0" HorizontalAlignment="Right">
+      <ItemsControl.ItemsPanel>
+        <ItemsPanelTemplate>
+          <StackPanel Orientation="Horizontal" Spacing="8" />
+        </ItemsPanelTemplate>
+      </ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="svc:NotificationItem">
+          <Border Classes="toast" Classes.error="{Binding IsError}" Classes.warning="{Binding IsWarning}" Width="380" Margin="0,6">
+            <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+              <TextBlock Text="{Binding Glyph}" Classes.error="{Binding IsError}" Classes.warning="{Binding IsWarning}" Classes.info="{Binding IsInfo}" Margin="0,0,8,0" />
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="250" />
+                <TextBlock Text="{Binding CountText}" FontWeight="SemiBold" />
+              </StackPanel>
+              <Button Grid.Column="2" Classes="subtle" Content="✕" Padding="5,0" Command="{Binding $parent[Window].((vm:MainViewModel)DataContext).DismissToastCommand}" CommandParameter="{Binding}" />
+              <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding Detail}" Classes="dim small" TextTrimming="CharacterEllipsis" MaxLines="2" TextWrapping="Wrap" IsVisible="{Binding HasDetail}" />
+            </Grid>
+          </Border>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+
+    <!-- ============================== status bar -->
+    <Border Grid.Row="3" Classes="panel" BorderThickness="0,1,0,0" Padding="10,3">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="16">
+          <TextBlock Text="{Binding StatusProject}" FontWeight="SemiBold" />
+          <TextBlock Text="{Binding Git.BranchText}" Classes="dim" />
+          <TextBlock Text="{Binding ActiveAgents, StringFormat='active agents: {0}'}" />
+          <TextBlock Text="{Binding Tasks.Running, StringFormat='tasks running: {0}'}" Classes="dim" />
+          <TextBlock Text="{Binding Tasks.Queued, StringFormat='queued: {0}'}" Classes="dim" />
+          <TextBlock Text="dispatch paused" Classes="warning" IsVisible="{Binding SchedulerPaused}" />
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="14">
+          <Button Classes="subtle" Padding="4,0" Command="{Binding ShowApprovalsCommand}" IsVisible="{Binding Approvals.HasPending}">
+            <TextBlock Text="{Binding Approvals.PendingCount, StringFormat='{}{0} waiting for you'}" Classes="warning" FontWeight="SemiBold" />
+          </Button>
+          <Button Classes="subtle" Padding="4,0" Command="{Binding ShowProblemsCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="{Binding Notifications.ErrorCount, StringFormat='✖ {0}'}" Classes="error" />
+              <TextBlock Text="{Binding Notifications.WarningCount, StringFormat='▲ {0}'}" Classes="warning" />
+            </StackPanel>
+          </Button>
+          <TextBlock Text="{Binding ProviderStatus}" Classes="dim" VerticalAlignment="Center" />
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

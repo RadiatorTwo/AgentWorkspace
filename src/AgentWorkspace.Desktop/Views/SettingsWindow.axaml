@@ -1,0 +1,255 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AgentWorkspace.Desktop.ViewModels"
+        x:Class="AgentWorkspace.Desktop.Views.SettingsWindow"
+        x:DataType="vm:SettingsViewModel"
+        Title="Settings — Agent Workspace" Width="1120" Height="780" MinWidth="860" MinHeight="560" WindowStartupLocation="CenterOwner">
+  <Grid RowDefinitions="*,Auto">
+    <TabControl Classes="compact" Padding="0">
+      <!-- ============================== providers -->
+      <TabItem Header="Providers">
+        <ScrollViewer>
+          <StackPanel Margin="16" Spacing="10">
+            <TextBlock TextWrapping="Wrap" Classes="dim"
+                       Text="Providers are the command-line agents already installed and logged in on this machine. Agent Workspace stores no credentials and never falls back to API keys; log in with the provider's own CLI." />
+            <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
+              <TextBlock Text="Claude Code executable" VerticalAlignment="Center" />
+              <TextBox Grid.Column="1" Text="{Binding ClaudePath}" PlaceholderText="claude" />
+              <TextBlock Grid.Row="1" Text="Claude setting sources" VerticalAlignment="Center" ToolTip.Tip="Passed as --setting-sources. The default leaves out user-level hooks and plugins so worker runs are reproducible." />
+              <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding ClaudeSettingSources}" PlaceholderText="project,local" />
+              <TextBlock Grid.Row="2" Text="Codex executable" VerticalAlignment="Center" />
+              <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding CodexPath}" PlaceholderText="codex" />
+              <CheckBox Grid.Row="3" Grid.Column="1" IsChecked="{Binding CodexDisableUserMcpServers}"
+                        Content="Disable the user's own Codex MCP servers inside managed sessions (recommended: pre-approved MCP tools can bypass the sandbox)" />
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Content="Check providers and reload models" Command="{Binding RefreshProvidersCommand}" />
+              <TextBlock Text="Checking…" Classes="dim" VerticalAlignment="Center" IsVisible="{Binding IsLoadingProviders}" />
+            </StackPanel>
+            <ItemsControl ItemsSource="{Binding Providers}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ProviderInfoViewModel">
+                  <Border Classes="card" Margin="0,0,0,10">
+                    <StackPanel Spacing="4">
+                      <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Ellipse Classes="dot" Classes.done="{Binding IsOk}" Classes.failed="{Binding !IsOk}" />
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="15" />
+                      </StackPanel>
+                      <SelectableTextBlock Text="{Binding Status}" TextWrapping="Wrap" />
+                      <TextBlock Text="CAPABILITIES (AS VERIFIED BY THE ADAPTER)" Classes="section" />
+                      <ItemsControl ItemsSource="{Binding Capabilities}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate>
+                            <WrapPanel />
+                          </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="x:String">
+                            <TextBlock Text="{Binding}" Classes="small" Margin="0,0,18,2" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                      <SelectableTextBlock Text="{Binding Notes}" Classes="small" TextWrapping="Wrap" Opacity="0.8" />
+                      <TextBlock Text="MODELS REPORTED BY THE PROVIDER" Classes="section" />
+                      <ItemsControl ItemsSource="{Binding Models}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="x:String">
+                            <SelectableTextBlock Text="{Binding}" Classes="mono" />
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- ============================== agents -->
+      <TabItem Header="Agents">
+        <Grid ColumnDefinitions="280,*">
+          <Grid RowDefinitions="*,Auto" Margin="10">
+            <ListBox ItemsSource="{Binding Agents}" SelectedItem="{Binding SelectedAgent}">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:AgentEditorItem">
+                  <StackPanel>
+                    <TextBlock Text="{Binding Display}" Classes.error="{Binding !IsValid}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding ScopeText}" Classes="dim small" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <WrapPanel Grid.Row="1" Margin="0,8,0,0">
+              <Button Content="New" Margin="0,0,6,6" Command="{Binding NewAgentCommand}" />
+              <Button Content="Duplicate" Margin="0,0,6,6" Command="{Binding DuplicateAgentCommand}" />
+              <Button Content="Delete…" Margin="0,0,6,6" Command="{Binding DeleteAgentCommand}" />
+              <Button Content="Project override" Margin="0,0,6,6" Command="{Binding CreateOverrideCommand}" IsEnabled="{Binding HasProject}" ToolTip.Tip="Create a variant of the selected template that only applies to the currently selected project" />
+              <Button Content="Import…" Margin="0,0,6,6" Command="{Binding ImportRolesCommand}" />
+              <Button Content="Export…" Margin="0,0,6,6" Command="{Binding ExportRolesCommand}" />
+            </WrapPanel>
+          </Grid>
+          <ScrollViewer Grid.Column="1" DataContext="{Binding SelectedAgent}" IsVisible="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SelectedAgent, Converter={x:Static ObjectConverters.IsNotNull}}">
+            <StackPanel Margin="6,10,18,16" Spacing="4" x:DataType="vm:AgentEditorItem">
+              <TextBlock Text="{Binding ScopeText}" Classes="dim" />
+              <Grid ColumnDefinitions="*,*,*" ColumnSpacing="10">
+                <StackPanel>
+                  <TextBlock Text="NAME" Classes="section" />
+                  <TextBox Text="{Binding Name}" />
+                </StackPanel>
+                <StackPanel Grid.Column="1">
+                  <TextBlock Text="ROLE TYPE" Classes="section" />
+                  <ComboBox ItemsSource="{x:Static vm:AgentEditorItem.RoleTypes}" SelectedItem="{Binding RoleType}" HorizontalAlignment="Stretch" />
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Text="MAX CONCURRENT TASKS" Classes="section" />
+                  <NumericUpDown Value="{Binding MaxConcurrency}" Minimum="1" Maximum="16" Increment="1" FormatString="0" />
+                </StackPanel>
+              </Grid>
+              <Grid ColumnDefinitions="*,*,*" ColumnSpacing="10">
+                <StackPanel>
+                  <TextBlock Text="PROVIDER" Classes="section" />
+                  <ComboBox ItemsSource="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).ProviderIds}" SelectedItem="{Binding ProviderId}" HorizontalAlignment="Stretch" />
+                </StackPanel>
+                <StackPanel Grid.Column="1">
+                  <TextBlock Text="MODEL (EMPTY = PROVIDER DEFAULT)" Classes="section" />
+                  <AutoCompleteBox Text="{Binding Model}" ItemsSource="{Binding ModelOptions}" MinimumPrefixLength="0" FilterMode="Contains" />
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Text="EFFORT (@highest = DEEPEST SUPPORTED)" Classes="section" />
+                  <AutoCompleteBox Text="{Binding Effort}" ItemsSource="{Binding EffortOptions}" MinimumPrefixLength="0" FilterMode="None" />
+                </StackPanel>
+              </Grid>
+              <TextBlock Text="{Binding Validation}" Classes="warning" TextWrapping="Wrap" />
+              <TextBlock Text="ROLE PROMPT" Classes="section" />
+              <TextBox Text="{Binding Prompt}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="150" MaxHeight="300" FontFamily="{StaticResource MonoFont}" FontSize="12" />
+              <TextBlock Text="PERMISSIONS — REQUESTED LEVEL AND WHAT THE PROVIDER ACTUALLY ENFORCES" Classes="section" />
+              <ItemsControl ItemsSource="{Binding Permissions}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:PermissionRow">
+                    <Grid ColumnDefinitions="160,110,*" Margin="0,2">
+                      <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                      <ComboBox Grid.Column="1" ItemsSource="{x:Static vm:PermissionRow.Levels}" SelectedItem="{Binding Level}" HorizontalAlignment="Stretch" />
+                      <TextBlock Grid.Column="2" Text="{Binding Effective}" Classes="dim small" Classes.error="{Binding IsUnenforceable}" Margin="10,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,10,0,0">
+                <Button Classes="accent" Content="Save agent" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SaveAgentCommand}" />
+              </StackPanel>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </TabItem>
+
+      <!-- ============================== teams -->
+      <TabItem Header="Teams">
+        <Grid ColumnDefinitions="280,*">
+          <Grid RowDefinitions="*,Auto" Margin="10">
+            <ListBox ItemsSource="{Binding Teams}" SelectedItem="{Binding SelectedTeam}">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:TeamEditorItem">
+                  <TextBlock Text="{Binding Name}" />
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="0,8,0,0">
+              <Button Content="New" Command="{Binding NewTeamCommand}" />
+              <Button Content="Delete…" Command="{Binding DeleteTeamCommand}" />
+            </StackPanel>
+          </Grid>
+          <ScrollViewer Grid.Column="1" DataContext="{Binding SelectedTeam}" IsVisible="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SelectedTeam, Converter={x:Static ObjectConverters.IsNotNull}}">
+            <StackPanel Margin="6,10,18,16" Spacing="4" x:DataType="vm:TeamEditorItem">
+              <TextBlock Text="NAME" Classes="section" />
+              <TextBox Text="{Binding Name}" MaxWidth="420" HorizontalAlignment="Left" MinWidth="320" />
+              <TextBlock Text="MEMBERS" Classes="section" />
+              <ItemsControl ItemsSource="{Binding Members}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TeamMemberToggle">
+                    <CheckBox IsChecked="{Binding IsMember}" Content="{Binding Name}" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <TextBlock Text="COORDINATOR (EXACTLY ONE)" Classes="section" />
+              <ComboBox ItemsSource="{Binding Candidates}" SelectedItem="{Binding Coordinator}" MinWidth="320">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TeamMemberToggle">
+                    <TextBlock Text="{Binding Name}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <TextBlock Text="{Binding Validation}" Classes="warning" TextWrapping="Wrap" />
+              <Button Classes="accent" Content="Save team" Margin="0,10,0,0" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SaveTeamCommand}" />
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+      </TabItem>
+
+      <!-- ============================== orchestration -->
+      <TabItem Header="Orchestration">
+        <ScrollViewer>
+          <StackPanel Margin="16" Spacing="6" MaxWidth="760" HorizontalAlignment="Left">
+            <TextBlock Text="CONCURRENCY" Classes="section" />
+            <Grid ColumnDefinitions="300,160" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+              <TextBlock Text="Worker tasks overall" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Column="1" Value="{Binding GlobalConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
+              <TextBlock Grid.Row="1" Text="Worker tasks per provider" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding PerProviderConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
+              <TextBlock Grid.Row="2" Text="Worker tasks per project" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding PerProjectConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
+            </Grid>
+            <TextBlock TextWrapping="Wrap" Classes="dim small" Text="A coordinator waiting for results never occupies a worker slot. Read tasks run in parallel; one writer at a time per overlapping directory tree." />
+            <CheckBox IsChecked="{Binding AllowParallelWriters}" Content="Allow parallel writers when tasks declare disjoint file scopes (off by default; scopes are advisory, not enforced by providers)" />
+            <TextBlock Text="BUDGETS — THEY STOP RUNAWAY LOOPS, THEY ARE NOT ROUND LIMITS" Classes="section" />
+            <Grid ColumnDefinitions="300,160" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="6">
+              <TextBlock Text="Tasks per workflow" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Column="1" Value="{Binding MaxTasks}" Minimum="1" Maximum="100000" FormatString="0" />
+              <TextBlock Grid.Row="1" Text="Attempts per task (coordinator retries)" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding MaxAttempts}" Minimum="1" Maximum="50" FormatString="0" />
+              <TextBlock Grid.Row="2" Text="Identical failures before a cycle is reported" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding MaxIdenticalFailures}" Minimum="1" Maximum="50" FormatString="0" />
+              <TextBlock Grid.Row="3" Text="Coordinator turns without progress" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="3" Grid.Column="1" Value="{Binding MaxNonProgress}" Minimum="1" Maximum="50" FormatString="0" />
+              <TextBlock Grid.Row="4" Text="Task timeout (minutes)" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="4" Grid.Column="1" Value="{Binding TaskTimeoutMinutes}" Minimum="1" Maximum="1440" FormatString="0" />
+              <TextBlock Grid.Row="5" Text="Task idle timeout (minutes without provider output)" VerticalAlignment="Center" />
+              <NumericUpDown Grid.Row="5" Grid.Column="1" Value="{Binding TaskIdleTimeoutMinutes}" Minimum="1" Maximum="1440" FormatString="0" />
+            </Grid>
+            <TextBlock TextWrapping="Wrap" Classes="dim small" Text="When a budget is reached the workflow stops with the reason shown in the chat, and you can continue deliberately. A retry you trigger yourself in the task monitor is always allowed." />
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- ============================== appearance -->
+      <TabItem Header="Appearance &amp; notifications">
+        <StackPanel Margin="16" Spacing="6" MaxWidth="760" HorizontalAlignment="Left">
+          <TextBlock Text="THEME" Classes="section" />
+          <ComboBox ItemsSource="{x:Static vm:SettingsViewModel.Themes}" SelectedItem="{Binding Theme}" MinWidth="200" />
+          <TextBlock Text="NOTIFICATIONS" Classes="section" />
+          <CheckBox IsChecked="{Binding ToastsEnabled}" Content="Show toasts (never more than three; identical notifications are merged and counted)" />
+          <Grid ColumnDefinitions="300,160" RowDefinitions="Auto,Auto" RowSpacing="6">
+            <TextBlock Text="Show toasts from severity" VerticalAlignment="Center" />
+            <ComboBox Grid.Column="1" ItemsSource="{x:Static vm:SettingsViewModel.Severities}" SelectedItem="{Binding ToastMinSeverity}" HorizontalAlignment="Stretch" />
+            <TextBlock Grid.Row="1" Text="Toast duration (seconds; errors stay 3× longer)" VerticalAlignment="Center" />
+            <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding ToastSeconds}" Minimum="2" Maximum="120" FormatString="0" />
+          </Grid>
+          <TextBlock TextWrapping="Wrap" Classes="dim small" Text="Every notification stays in the notification centre and the Problems panel until dismissed. Approval requests are never toasts; they wait in the Approvals panel." />
+          <TextBlock Text="LAYOUT" Classes="section" />
+          <TextBlock TextWrapping="Wrap" Classes="dim small" Text="Panel sizes, visibility and the window size are saved when the application closes. Shortcuts: Ctrl+B explorer, Ctrl+Shift+B monitor, Ctrl+J bottom panel, Ctrl+N new session, Ctrl+O open project, Ctrl+W close tab, Esc interrupt, Ctrl+, settings." />
+          <TextBlock Text="DATA DIRECTORY" Classes="section" />
+          <SelectableTextBlock Text="{Binding DataDirectory}" Classes="mono" />
+        </StackPanel>
+      </TabItem>
+    </TabControl>
+
+    <Border Grid.Row="1" Classes="panel" BorderThickness="0,1,0,0" Padding="14,8">
+      <Grid ColumnDefinitions="*,Auto,Auto">
+        <SelectableTextBlock Text="{Binding Message}" TextWrapping="Wrap" VerticalAlignment="Center" MaxHeight="80" />
+        <Button Grid.Column="1" Classes="accent" Content="Save settings" Command="{Binding SaveSettingsCommand}" Margin="10,0,0,0" ToolTip.Tip="Saves provider paths, limits, budgets, theme and notification settings. Agents and teams have their own save buttons." />
+        <Button Grid.Column="2" Content="Close" Margin="8,0,0,0" Click="OnClose" />
+      </Grid>
+    </Border>
+  </Grid>
+</Window>

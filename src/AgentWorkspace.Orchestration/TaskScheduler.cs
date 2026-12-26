@@ -1,0 +1,446 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Channels;
+using AgentWorkspace.Core.Abstractions;
+using AgentWorkspace.Core.Domain;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Core.Tasks;
+using AgentWorkspace.Infrastructure;
+using AgentWorkspace.Mcp;
+using Microsoft.Extensions.Logging;
+
+namespace AgentWorkspace.Orchestration;
+
+public enum RecoveryDecision { Retry, MarkFailed, MarkCompleted, Cancel }
+
+/// <summary>
+/// Persistent task scheduler. Owns task state transitions, dependency resolution, concurrency limits, the
+/// single-writer policy, cancellation, retries and crash recovery. The model never triggers work through chat text.
+/// </summary>
+public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProjectStore projects, ISessionStore sessions, LiveSessionManager live,
+    OrchestrationEvents events, OrchestrationOptions options, GitReader git, INotificationSink notify, ISettingsStore settings, IClock clock,
+    ILogger<TaskScheduler> logger) : IAsyncDisposable
+{
+    private sealed class Running
+    {
+        public required TaskRecord Task { get; init; }
+        public required string ProviderId { get; init; }
+        public required IReadOnlyList<string> Roots { get; init; }
+        public CancellationTokenSource Cts { get; } = new();
+        public string? CancelReason { get; set; }
+        public bool UserInterrupt { get; set; }
+        public bool TimedOut { get; set; }
+        public Task? Completion { get; set; }
+    }
+
+    private const string PausedKey = "scheduler.paused";
+    private readonly ConcurrentDictionary<string, Running> _running = new();
+    private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
+    private readonly CancellationTokenSource _stop = new();
+    private Task? _loop;
+
+    public bool Paused { get; private set; }
+    public int RunningCount => _running.Count;
+    public event Action<TaskRecord>? TaskFinished;
+    public event Action<bool>? PausedChanged;
+
+    public static string Fingerprint(string agentId, string title, string instructions, string workingDirectory, AccessIntent intent) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{agentId}\n{title.Trim()}\n{instructions.Trim()}\n{workingDirectory}\n{intent}")));
+
+    public async Task StartAsync()
+    {
+        Paused = await settings.GetAsync(PausedKey).ConfigureAwait(false) == "1";
+        _loop = Task.Run(LoopAsync);
+        Signal();
+    }
+
+    public void Signal() => _signal.Writer.TryWrite(true);
+
+    private async Task LoopAsync()
+    {
+        try
+        {
+            await foreach (var _ in _signal.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
+            {
+                try { await DispatchOnceAsync().ConfigureAwait(false); }
+                catch (Exception ex) { logger.LogError(ex, "Scheduler dispatch failed"); notify.Notify(NotificationSeverity.Error, "Scheduler error", ex.Message, "scheduler"); }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    // ---------------------------------------------------------------- dispatch
+
+    private async Task DispatchOnceAsync()
+    {
+        foreach (var t in await store.ListTasksInStatesAsync(TaskState.WaitingForDependency).ConfigureAwait(false))
+        {
+            var deps = new List<TaskRecord>();
+            foreach (var d in t.DependsOn) if (await store.GetTaskAsync(d).ConfigureAwait(false) is { } dep) deps.Add(dep);
+            if (deps.FirstOrDefault(d => d.State == TaskState.Cancelled) is { } cancelled)
+                await CancelCoreAsync(t, $"dependency {cancelled.Id} was cancelled").ConfigureAwait(false);
+            else if (deps.FirstOrDefault(d => d.State == TaskState.Failed) is { } failed)
+                await FinishWithoutRunAsync(t, TaskState.Failed, "failed", $"dependency {failed.Id} failed").ConfigureAwait(false);
+            else if (deps.All(d => d.State == TaskState.Completed))
+                events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed").ConfigureAwait(false));
+        }
+        if (Paused) return;
+
+        var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
+        var blockedWriterRoots = new List<IReadOnlyList<string>>();
+        foreach (var t in queued)
+        {
+            if (_running.Count >= options.GlobalConcurrency) break;
+            if (_running.ContainsKey(t.Id)) continue;
+            var agent = await AgentOverrides.GetEffectiveAsync(agents, t.AgentId, t.ProjectId).ConfigureAwait(false);
+            var project = await projects.GetAsync(t.ProjectId).ConfigureAwait(false);
+            if (agent == null || project == null)
+            {
+                await FinishWithoutRunAsync(t, TaskState.Failed, "failed", agent == null ? $"agent {t.AgentId} no longer exists" : "project no longer exists").ConfigureAwait(false);
+                continue;
+            }
+            var active = _running.Values.ToList();
+            if (active.Count(r => r.ProviderId == agent.ProviderId) >= options.PerProviderConcurrency) continue;
+            if (active.Count(r => r.Task.AgentId == agent.Id) >= Math.Max(1, agent.MaxConcurrency)) continue;
+            if (active.Count(r => r.Task.ProjectId == project.Id) >= options.PerProjectConcurrency) continue;
+            var roots = project.AllDirectories.ToList();
+            // A stable-snapshot reader must not jump ahead of a writer that is already waiting for the same roots.
+            if (t.Intent == AccessIntent.Read && t.RequiresStableSnapshot && blockedWriterRoots.Any(b => RootsOverlap(b, roots))) continue;
+            if (active.Any(r => Conflicts(t, roots, r)))
+            {
+                if (t.Intent == AccessIntent.Write) blockedWriterRoots.Add(roots);
+                continue;
+            }
+            await DispatchAsync(t, agent, project, roots).ConfigureAwait(false);
+        }
+    }
+
+    private static bool RootsOverlap(IReadOnlyList<string> a, IReadOnlyList<string> b) => a.Any(x => b.Any(y => PathCanonicalizer.Overlaps(x, y)));
+
+    private bool Conflicts(TaskRecord t, IReadOnlyList<string> roots, Running r)
+    {
+        if (!RootsOverlap(roots, r.Roots)) return false;
+        var tw = t.Intent == AccessIntent.Write; var rw = r.Task.Intent == AccessIntent.Write;
+        if (tw && rw) return !(options.AllowParallelWriters && ScopesDisjoint(t, r.Task));
+        if (tw && r.Task.RequiresStableSnapshot) return true;
+        if (t.RequiresStableSnapshot && rw) return true;
+        return false;
+    }
+
+    /// <summary>Both scopes must be explicit and must not overlap. Scopes are advisory unless a sandbox enforces them.</summary>
+    public static bool ScopesDisjoint(TaskRecord a, TaskRecord b)
+    {
+        if (a.FileScope.Count == 0 || b.FileScope.Count == 0) return false;
+        static IEnumerable<string> Full(TaskRecord t) => t.FileScope.Select(s => PathCanonicalizer.Canonicalize(Path.IsPathRooted(s) ? s : Path.Combine(t.WorkingDirectory, s)));
+        var fa = Full(a).ToList(); var fb = Full(b).ToList();
+        return !fa.Any(x => fb.Any(y => PathCanonicalizer.Overlaps(x, y)));
+    }
+
+    private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, Project project, IReadOnlyList<string> roots)
+    {
+        var entry = new Running { Task = t, ProviderId = agent.ProviderId, Roots = roots };
+        if (!_running.TryAdd(t.Id, entry)) return;
+        try
+        {
+            var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false) ?? throw new InvalidOperationException("workflow missing");
+            AgentSessionRecord? session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
+            if (session == null)
+            {
+                var now = clock.UtcNow;
+                session = new AgentSessionRecord
+                {
+                    Id = Ids.New("ses"), ProjectId = project.Id, AgentId = agent.Id, ProviderId = agent.ProviderId, Kind = SessionKind.Worker, Title = $"{agent.Name}: {t.Title}",
+                    ParentSessionId = wf.CoordinatorSessionId, CreatedAt = now, UpdatedAt = now,
+                };
+                await sessions.UpsertSessionAsync(session).ConfigureAwait(false);
+                events.RaiseSessionChanged(session);
+            }
+            // The Running transition and the attempt are persisted BEFORE any provider process is started.
+            var running = await store.TransitionAsync(t.Id, TaskState.Running, null, x => x with { WorkerSessionId = session.Id }).ConfigureAwait(false);
+            var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
+            running = running with { AttemptCount = attempt.Number };
+            events.RaiseTaskChanged(running);
+            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf));
+        }
+        catch (Exception ex)
+        {
+            _running.TryRemove(t.Id, out _);
+            logger.LogError(ex, "Failed to dispatch task {Task}", t.Id);
+            notify.Notify(NotificationSeverity.Error, "Task could not be dispatched", ex.Message, "scheduler");
+        }
+    }
+
+    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf)
+    {
+        var observed = new HashSet<string>(PathCanonicalizer.Comparer);
+        var finalState = TaskState.Failed; string status = "failed"; string? reason = null; string finalText = ""; string? providerSessionId = null;
+        var before = new Dictionary<string, Dictionary<string, string>>();
+        try
+        {
+            if (t.Intent == AccessIntent.Write)
+                foreach (var root in entry.Roots) before[root] = await git.SnapshotAsync(root, entry.Cts.Token).ConfigureAwait(false);
+
+            var provider = await live.EnsureStartedAsync(session, agent, project, coordinator: false, mcp: null, TimeSpan.FromMinutes(wf.Budget.TaskIdleTimeoutMinutes), entry.Cts.Token).ConfigureAwait(false);
+            providerSessionId = provider.ProviderSessionId;
+            attempt = attempt with { State = AttemptState.Running, LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ProcessId = provider.Process?.Pid, ProcessStartTime = provider.Process?.StartTimeUtc };
+            await store.UpdateAttemptAsync(attempt).ConfigureAwait(false);
+
+            var prereqs = new List<(TaskRecord, TaskResult?)>();
+            foreach (var d in t.DependsOn)
+                if (await store.GetTaskAsync(d).ConfigureAwait(false) is { } dt) prereqs.Add((dt, await store.GetLatestResultAsync(d).ConfigureAwait(false)));
+            var prompt = Prompts.WorkerTask(t, prereqs);
+            await live.AppendAsync(session.Id, MessageRole.Orchestrator, "message", prompt).ConfigureAwait(false);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)));
+            using var reg = timeout.Token.Register(() => { entry.TimedOut = true; entry.Cts.Cancel(); });
+            var done = await live.RunTurnAsync(session.Id, prompt, t.Id, entry.Cts.Token, e =>
+            {
+                if (e is FileOperationObserved f) lock (observed) observed.Add(f.Path);
+                if (e is SessionStarted s) providerSessionId = s.ProviderSessionId;
+            }).ConfigureAwait(false);
+            finalText = done.FinalText;
+            providerSessionId = live.ProviderSessionIdOf(session.Id) ?? providerSessionId;
+            switch (done.Outcome)
+            {
+                case TurnOutcome.Completed: finalState = TaskState.Completed; status = "completed"; break;
+                case TurnOutcome.Interrupted when entry.TimedOut: finalState = TaskState.Failed; status = "failed"; reason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted"; break;
+                case TurnOutcome.Interrupted when entry.CancelReason != null: finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; break;
+                case TurnOutcome.Interrupted: finalState = TaskState.Interrupted; status = "interrupted"; reason = entry.UserInterrupt ? "interrupted by the user" : done.Error ?? "interrupted"; break;
+                default: finalState = TaskState.Failed; status = "failed"; reason = done.Error ?? "provider turn failed"; break;
+            }
+        }
+        catch (ProviderException ex)
+        {
+            reason = ex.Message;
+            notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ex.Kind}", ex.Message, agent.ProviderId);
+        }
+        catch (OperationCanceledException)
+        {
+            if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
+            else if (entry.TimedOut) reason = "task timeout exceeded before the provider turn started";
+            else { finalState = TaskState.Interrupted; status = "interrupted"; reason = entry.UserInterrupt ? "interrupted by the user" : "interrupted"; }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Task {Task} crashed", t.Id);
+            reason = "internal error: " + ex.Message;
+        }
+
+        try
+        {
+            if (t.Intent == AccessIntent.Write)
+                foreach (var root in entry.Roots)
+                {
+                    var after = await git.SnapshotAsync(root).ConfigureAwait(false);
+                    if (before.TryGetValue(root, out var b))
+                        foreach (var rel in GitReader.DiffSnapshots(b, after)) observed.Add(Path.GetFullPath(Path.Combine(root, rel)));
+                }
+            var (summary, evidence, files, verification, limitations) = ResultParser.Parse(finalText);
+            if (status != "completed" && reason != null) summary = summary.Length > 0 ? $"{reason}\n\n{summary}" : reason;
+            var result = new TaskResult
+            {
+                TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = summary, Evidence = evidence, ClaimedChangedFiles = files, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList(),
+                Verification = verification, Limitations = limitations, ProviderSessionId = providerSessionId, FullOutput = finalText, CreatedAt = clock.UtcNow,
+            };
+            await store.UpdateAttemptAsync(attempt with
+            {
+                State = finalState switch { TaskState.Completed => AttemptState.Completed, TaskState.Cancelled => AttemptState.Cancelled, TaskState.Interrupted => AttemptState.Interrupted, _ => AttemptState.Failed },
+                ProviderSessionId = providerSessionId, Error = status == "completed" ? null : reason, FinishedAt = clock.UtcNow,
+            }).ConfigureAwait(false);
+            await store.SaveResultAsync(result, t.WorkflowId).ConfigureAwait(false);
+            var finished = await store.TransitionAsync(t.Id, finalState, reason).ConfigureAwait(false);
+            if (options.CloseWorkerSessionsAfterTask) await live.CloseAsync(session.Id).ConfigureAwait(false);
+            _running.TryRemove(t.Id, out _);
+            events.RaiseTaskChanged(finished);
+            if (finalState == TaskState.Cancelled) await CancelDependentsAsync(finished).ConfigureAwait(false);
+            RaiseFinished(finished);
+        }
+        catch (Exception ex)
+        {
+            _running.TryRemove(t.Id, out _);
+            logger.LogError(ex, "Failed to finalize task {Task}", t.Id);
+            notify.Notify(NotificationSeverity.Error, "Task result could not be saved", ex.Message, "scheduler");
+        }
+        finally { entry.Cts.Dispose(); Signal(); }
+    }
+
+    private void RaiseFinished(TaskRecord t)
+    {
+        try { TaskFinished?.Invoke(t); } catch (Exception ex) { logger.LogError(ex, "TaskFinished handler failed"); }
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    /// <summary>Created -> Queued or WaitingForDependency.</summary>
+    public async Task<TaskRecord> ScheduleAsync(TaskRecord t)
+    {
+        if (t.State != TaskState.Created) return t;
+        var to = t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued;
+        var n = await store.TransitionAsync(t.Id, to).ConfigureAwait(false);
+        events.RaiseTaskChanged(n);
+        Signal();
+        return n;
+    }
+
+    public async Task<TaskRecord> CancelAsync(string taskId, string reason)
+    {
+        var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
+        if (t.IsTerminal) return t;
+        return await CancelCoreAsync(t, reason).ConfigureAwait(false);
+    }
+
+    private async Task<TaskRecord> CancelCoreAsync(TaskRecord t, string reason)
+    {
+        if (_running.TryGetValue(t.Id, out var r))
+        {
+            // Graceful: the session interrupts the provider turn; the pump terminates only the owned process if that fails.
+            r.CancelReason = reason;
+            try { r.Cts.Cancel(); } catch (ObjectDisposedException) { }
+            return t;
+        }
+        var cancelled = await FinishWithoutRunAsync(t, TaskState.Cancelled, "cancelled", reason).ConfigureAwait(false);
+        await CancelDependentsAsync(cancelled).ConfigureAwait(false);
+        return cancelled;
+    }
+
+    private async Task CancelDependentsAsync(TaskRecord t)
+    {
+        foreach (var d in (await store.ListTasksAsync(t.WorkflowId).ConfigureAwait(false)).Where(x => !x.IsTerminal && x.DependsOn.Contains(t.Id)))
+            await CancelCoreAsync(d, $"dependency {t.Id} was cancelled").ConfigureAwait(false);
+    }
+
+    /// <summary>Moves a task that never started (or is not running) to a terminal state and records a result so the coordinator is informed.</summary>
+    private async Task<TaskRecord> FinishWithoutRunAsync(TaskRecord t, TaskState state, string status, string reason)
+    {
+        TaskRecord n;
+        try { n = await store.TransitionAsync(t.Id, state, reason).ConfigureAwait(false); }
+        catch (IllegalTransitionException) { return await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t; }
+        var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
+        await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = reason, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
+        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, Limitations = "The task did not run.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+        n = n with { AttemptCount = attempt.Number };
+        events.RaiseTaskChanged(n);
+        RaiseFinished(n);
+        Signal();
+        return n;
+    }
+
+    /// <summary>User-requested interrupt of a running task: the task becomes Interrupted and needs an explicit decision.</summary>
+    public Task InterruptAsync(string taskId)
+    {
+        if (_running.TryGetValue(taskId, out var r)) { r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Explicit retry. Never automatic. <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
+    public async Task<TaskRecord> RetryAsync(string taskId, string? additionalInstructions, bool userDecision)
+    {
+        var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
+        if (t.State is not (TaskState.Failed or TaskState.Cancelled or TaskState.Interrupted))
+            throw new ToolException("invalid_state", $"Only failed, cancelled or interrupted tasks can be retried; this task is {t.State}.");
+        if (t.State == TaskState.Interrupted && t.Intent == AccessIntent.Write && !userDecision)
+            throw new ToolException("recovery_decision_required", "This write task was interrupted and may have partially applied changes. The user must inspect the changes and decide (retry, mark failed, mark completed or cancel) in the task monitor. Use request_user_input to ask.");
+        var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false);
+        if (!userDecision && wf != null && t.AttemptCount >= wf.Budget.MaxAttemptsPerTask)
+            throw new ToolException("attempt_budget_exceeded", $"Task {t.Id} already used {t.AttemptCount} of {wf.Budget.MaxAttemptsPerTask} attempts. This is a repeated failure cycle. Change the approach, or ask the user (request_user_input) to deliberately allow more attempts.");
+        var to = t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued;
+        var n = await store.TransitionAsync(t.Id, to, userDecision ? "retry requested by user" : "retry requested by coordinator",
+            x => string.IsNullOrWhiteSpace(additionalInstructions) ? x : x with { Instructions = x.Instructions + "\n\n## Additional instructions for this retry\n" + additionalInstructions.Trim() }).ConfigureAwait(false);
+        events.RaiseTaskChanged(n);
+        Signal();
+        return n;
+    }
+
+    /// <summary>Explicit user decision for an Interrupted task. Changes on disk are never reverted automatically.</summary>
+    public async Task<TaskRecord> ResolveInterruptedAsync(string taskId, RecoveryDecision decision)
+    {
+        var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
+        if (t.State != TaskState.Interrupted) throw new ToolException("invalid_state", $"Task is {t.State}, not Interrupted.");
+        if (decision == RecoveryDecision.Retry) return await RetryAsync(taskId, "The previous attempt was interrupted and may have left partial changes. Inspect the current state of the files before continuing.", true).ConfigureAwait(false);
+        var (state, note) = decision switch
+        {
+            RecoveryDecision.MarkCompleted => (TaskState.Completed, "marked completed by the user after an interruption"),
+            RecoveryDecision.Cancel => (TaskState.Cancelled, "cancelled by the user after an interruption"),
+            _ => (TaskState.Failed, "marked failed by the user after an interruption"),
+        };
+        var n = await store.TransitionAsync(t.Id, state, note).ConfigureAwait(false);
+        var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
+        await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Completed ? AttemptState.Completed : state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = note, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
+        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = state.ToString().ToLowerInvariant(), Summary = "User recovery decision: " + note, Limitations = "No worker output for this decision; verify the workspace state independently.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+        events.RaiseTaskChanged(n);
+        if (state == TaskState.Cancelled) await CancelDependentsAsync(n).ConfigureAwait(false);
+        RaiseFinished(n);
+        Signal();
+        return n;
+    }
+
+    public async Task<TaskRecord> HoldAsync(string taskId)
+    {
+        var n = await store.TransitionAsync(taskId, TaskState.Paused, "held by the user").ConfigureAwait(false);
+        events.RaiseTaskChanged(n); return n;
+    }
+
+    public async Task<TaskRecord> ReleaseAsync(string taskId)
+    {
+        var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
+        var n = await store.TransitionAsync(taskId, t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued, "released by the user").ConfigureAwait(false);
+        events.RaiseTaskChanged(n); Signal(); return n;
+    }
+
+    /// <summary>Pause stops dispatching new work. Running provider turns continue; processes are never suspended.</summary>
+    public async Task SetPausedAsync(bool paused)
+    {
+        Paused = paused;
+        await settings.SetAsync(PausedKey, paused ? "1" : "0").ConfigureAwait(false);
+        PausedChanged?.Invoke(paused);
+        if (!paused) Signal();
+    }
+
+    // ---------------------------------------------------------------- recovery
+
+    /// <summary>
+    /// Startup reconciliation. Attempts that were live when the application exited are never rerun automatically:
+    /// owned orphan processes are terminated (PID + start time must match), tasks become Interrupted and wait for a decision.
+    /// </summary>
+    public async Task<int> RecoverAsync()
+    {
+        var count = 0;
+        foreach (var a in await store.ListUnfinishedAttemptsAsync().ConfigureAwait(false))
+        {
+            if (a.ProcessId is { } pid && a.ProcessStartTime is { } start && ProcessHost.TryKillOwned(pid, start))
+                logger.LogWarning("Terminated orphaned provider process {Pid} of attempt {Attempt}", pid, a.Id);
+            await store.UpdateAttemptAsync(a with { State = AttemptState.Interrupted, Error = "application exited while the attempt was running", FinishedAt = clock.UtcNow }).ConfigureAwait(false);
+        }
+        foreach (var t in await store.ListTasksInStatesAsync(TaskState.Running, TaskState.WaitingForApproval, TaskState.WaitingForInput).ConfigureAwait(false))
+        {
+            var reason = t.Intent == AccessIntent.Write
+                ? "The application exited while this write task was running. Changes may be partially applied. Inspect the workspace and decide how to proceed; nothing was rerun or reverted."
+                : "The application exited while this task was running. It was not rerun automatically.";
+            var n = await store.TransitionAsync(t.Id, TaskState.Interrupted, reason).ConfigureAwait(false);
+            var last = (await store.ListAttemptsAsync(t.Id).ConfigureAwait(false)).LastOrDefault();
+            if (last != null)
+                await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = last.Id, Status = "interrupted", Summary = reason, Limitations = "No worker report exists for this attempt.", ProviderSessionId = last.ProviderSessionId, CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+            events.RaiseTaskChanged(n);
+            count++;
+        }
+        var ambiguous = await store.MarkDeliveringAsAmbiguousAsync().ConfigureAwait(false);
+        if (count > 0 || ambiguous > 0)
+            notify.Notify(NotificationSeverity.Warning, "Recovered after an unclean shutdown", $"{count} task(s) were marked Interrupted and need a decision. {ambiguous} result delivery(ies) are ambiguous and will be redelivered marked as such.", "recovery");
+        return count;
+    }
+
+    private int _disposed;
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _stop.Cancel();
+        _signal.Writer.TryComplete();
+        if (_loop != null) try { await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch (Exception) { }
+        // On orderly shutdown running turns are interrupted; their tasks end up Interrupted (never silently rerun).
+        foreach (var r in _running.Values) { r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
+        var pending = _running.Values.Select(r => r.Completion).Where(c => c != null).Cast<Task>().ToArray();
+        if (pending.Length > 0) try { await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(25)).ConfigureAwait(false); } catch (Exception) { }
+        _stop.Dispose();
+    }
+}

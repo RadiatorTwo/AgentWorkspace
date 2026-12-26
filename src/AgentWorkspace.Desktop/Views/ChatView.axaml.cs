@@ -1,0 +1,71 @@
+using AgentWorkspace.Desktop.ViewModels;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+
+namespace AgentWorkspace.Desktop.Views;
+
+public sealed partial class ChatView : UserControl
+{
+    private ChatViewModel? _vm;
+    private bool _stick = true;
+    private bool _scrollQueued;
+
+    public ChatView()
+    {
+        InitializeComponent();
+        InputBox.AddHandler(KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
+        Scroll.ScrollChanged += OnScrollChanged;
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        base.OnDataContextChanged(e);
+        if (_vm != null) _vm.ContentGrew -= OnContentGrew;
+        _vm = DataContext as ChatViewModel;
+        _stick = true;
+        if (_vm != null) { _vm.ContentGrew += OnContentGrew; OnContentGrew(); }
+    }
+
+    protected override void OnDetachedFromVisualTree(Avalonia.VisualTreeAttachmentEventArgs e)
+    {
+        base.OnDetachedFromVisualTree(e);
+        if (_vm != null) _vm.ContentGrew -= OnContentGrew;
+        _vm = null;
+    }
+
+    protected override void OnAttachedToVisualTree(Avalonia.VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_vm == null && DataContext is ChatViewModel vm) { _vm = vm; vm.ContentGrew += OnContentGrew; OnContentGrew(); }
+    }
+
+    /// <summary>Follows new output only while the user is at the end; reading older messages is never interrupted.</summary>
+    private void OnScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (e.ExtentDelta.Y != 0 && e.OffsetDelta.Y == 0) return;   // content grew; not a user scroll
+        _stick = Scroll.Offset.Y >= Scroll.Extent.Height - Scroll.Viewport.Height - 48;
+    }
+
+    private void OnContentGrew()
+    {
+        if (!_stick || _scrollQueued) return;
+        _scrollQueued = true;
+        Dispatcher.UIThread.Post(() => { _scrollQueued = false; if (_stick) Scroll.ScrollToEnd(); }, DispatcherPriority.Loaded);
+    }
+
+    private void OnInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        {
+            e.Handled = true;
+            _vm?.SendCommand.Execute(null);
+        }
+        else if (e.Key == Key.Escape && _vm is { IsBusy: true })
+        {
+            e.Handled = true;
+            _vm.InterruptCommand.Execute(null);
+        }
+    }
+}
