@@ -94,6 +94,25 @@ public sealed class ProviderLimitTrackerTests : IDisposable
     }
 
     [Fact]
+    public void Limit_error_does_nothing_while_a_block_exists()
+    {
+        _tracker.Report("p", Reached("codex", Now.AddMinutes(5)));
+        _tracker.ReportLimitError("p");
+        Assert.Equal(Now.AddMinutes(5), _tracker.BlockedUntil("p"));
+        Assert.Single(_changed);
+        Assert.Single(_sink.Items);
+    }
+
+    [Fact]
+    public void Not_reached_status_clears_an_error_block()
+    {
+        _tracker.ReportLimitError("p");
+        _tracker.Report("p", NotReached("x"));
+        Assert.Null(_tracker.BlockedUntil("p"));
+        Assert.Equal(["p", "p"], _changed);
+    }
+
+    [Fact]
     public void Limit_error_alone_blocks_for_the_cooldown()
     {
         _tracker.ReportLimitError("p");

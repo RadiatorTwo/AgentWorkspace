@@ -37,14 +37,14 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         if (!status.Reached) { Clear(providerId, status.Scope); return; }
         var now = clock.UtcNow;
         var until = status.ResetsAt is { } at && at > now && at <= now + MaxPlausibleReset ? at : now + options.UsageLimitCooldown;
-        SetBlock(providerId, status.Scope, now, until, onlyIfLonger: false);
+        SetBlock(providerId, status.Scope, now, until, onlyIfFree: false);
     }
 
-    /// <summary>A limit error without usable status data: blocks for the cooldown unless a longer block exists.</summary>
+    /// <summary>A limit error without status data: blocks for the cooldown. Does nothing while the provider is blocked, so it never overruns a known reset time.</summary>
     public void ReportLimitError(string providerId)
     {
         var now = clock.UtcNow;
-        SetBlock(providerId, ErrorScope, now, now + options.UsageLimitCooldown, onlyIfLonger: true);
+        SetBlock(providerId, ErrorScope, now, now + options.UsageLimitCooldown, onlyIfFree: true);
     }
 
     /// <summary>Null when the provider is not blocked or its block has expired.</summary>
@@ -62,14 +62,14 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         return latest;
     }
 
-    private void SetBlock(string providerId, string scope, DateTimeOffset now, DateTimeOffset until, bool onlyIfLonger)
+    private void SetBlock(string providerId, string scope, DateTimeOffset now, DateTimeOffset until, bool onlyIfFree)
     {
         bool wasFree;
         lock (_gate)
         {
             if (_disposed) return;
             var current = LatestBlock(providerId, now);
-            if (onlyIfLonger && current >= until) return;
+            if (onlyIfFree && current != null) return;
             wasFree = current == null;
             if (!_blocks.TryGetValue(providerId, out var scopes)) _blocks[providerId] = scopes = [];
             if (scopes.TryGetValue(scope, out var old))
@@ -86,14 +86,21 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         RaiseChanged(providerId);
     }
 
+    /// <summary>Clears the scope and the error block: that one has no status of its own that could clear it.</summary>
     private void Clear(string providerId, string scope)
     {
+        var cleared = false;
         lock (_gate)
         {
-            if (!_blocks.TryGetValue(providerId, out var scopes) || !scopes.Remove(scope, out var block)) return;
-            block.Timer?.Dispose();
+            if (!_blocks.TryGetValue(providerId, out var scopes)) return;
+            foreach (var key in new[] { scope, ErrorScope })
+            {
+                if (!scopes.Remove(key, out var block)) continue;
+                block.Timer?.Dispose();
+                cleared = true;
+            }
         }
-        RaiseChanged(providerId);
+        if (cleared) RaiseChanged(providerId);
     }
 
     private static void Arm(Block block)
