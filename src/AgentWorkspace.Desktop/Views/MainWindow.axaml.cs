@@ -137,7 +137,7 @@ public sealed partial class MainWindow : Window
         if (_settings != null) { _settings.Activate(); return; }
         var vm = new SettingsViewModel(_vm.Services, _vm);
         _settings = new SettingsWindow { DataContext = vm };
-        _settings.Closed += (_, _) => _settings = null;
+        _settings.Closed += (_, _) => { _settings = null; vm.Dispose(); };
         _settings.Show(this);
         _ = vm.LoadAsync();
     }

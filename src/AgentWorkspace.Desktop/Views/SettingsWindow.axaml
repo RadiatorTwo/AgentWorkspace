@@ -36,6 +36,7 @@
                         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="15" />
                       </StackPanel>
                       <SelectableTextBlock Text="{Binding Status}" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding LimitText}" Classes="warning" TextWrapping="Wrap" IsVisible="{Binding LimitText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                       <TextBlock Text="CAPABILITIES (AS VERIFIED BY THE ADAPTER)" Classes="section" />
                       <ItemsControl ItemsSource="{Binding Capabilities}">
                         <ItemsControl.ItemsPanel>

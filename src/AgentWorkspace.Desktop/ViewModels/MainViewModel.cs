@@ -231,6 +231,7 @@ public sealed partial class MainViewModel : ObservableObject
                     break;
                 case AgentSessionRecord s:
                     _sessionLabels[s.Id] = AgentName(s.AgentId);
+                    Tasks.OnSessionChanged(s);
                     _chatsBySession.GetValueOrDefault(s.Id)?.OnSessionChanged(s);
                     if (s.ProjectId == SelectedProject?.Id) UpsertSession(s);
                     break;

@@ -33,7 +33,7 @@ public sealed partial class TaskItemViewModel : ObservableObject
     [ObservableProperty] private bool _isWaiting;
     [ObservableProperty] private bool _needsDecision;
 
-    public void Update(TaskRecord t, string agentName, string? waitLabel = null, string waitDetail = "")
+    public void Update(TaskRecord t, string agentName, string? waitLabel = null, string waitDetail = "", string? fallbackProvider = null)
     {
         Record = t; Title = t.Title; AgentName = agentName; Reason = t.StateReason ?? "";
         WaitDetail = waitDetail; HasWaitDetail = waitDetail.Length > 0;
@@ -48,7 +48,7 @@ public sealed partial class TaskItemViewModel : ObservableObject
         IsFailed = t.State is TaskState.Failed or TaskState.Cancelled or TaskState.Interrupted;
         NeedsDecision = t.State == TaskState.Interrupted;
         IsWaiting = !IsRunning && !IsDone && !IsFailed;
-        Meta = $"{(t.Intent == AccessIntent.Write ? "write" : "read")}{(t.IsReview ? " · review" : "")}{(t.RequiresStableSnapshot ? " · stable snapshot" : "")} · attempt {Math.Max(1, t.AttemptCount)}{(t.DependsOn.Count > 0 ? $" · {t.DependsOn.Count} dependency(ies)" : "")}";
+        Meta = $"{(t.Intent == AccessIntent.Write ? "write" : "read")}{(t.IsReview ? " · review" : "")}{(t.RequiresStableSnapshot ? " · stable snapshot" : "")} · attempt {Math.Max(1, t.AttemptCount)}{(t.DependsOn.Count > 0 ? $" · {t.DependsOn.Count} dependency(ies)" : "")}{(fallbackProvider != null ? $" · on {fallbackProvider}" : "")}";
     }
 }
 
@@ -58,6 +58,10 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
     public const int MaxItems = 1000;
     private readonly Dictionary<string, TaskItemViewModel> _byId = new();
     private string? _projectId;
+    /// <summary>Session ID to the provider it runs on.</summary>
+    private readonly Dictionary<string, string> _sessionProviders = new();
+    /// <summary>Agent ID to the primary provider it has in the loaded project.</summary>
+    private Dictionary<string, string> _primaryProviders = new();
     public ObservableCollection<TaskItemViewModel> Items { get; } = [];
 
     [ObservableProperty] private int _running;
@@ -81,14 +85,22 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
     {
         _projectId = projectId;
         var all = projectId == null ? [] : (await s.Tasks.ListTasksInStatesAsync(Enum.GetValues<TaskState>())).Where(t => t.ProjectId == projectId).OrderByDescending(t => t.CreatedAt).Take(MaxItems).ToList();
+        var sessions = projectId == null ? [] : await s.Sessions.ListSessionsAsync(projectId);
+        var agents = await s.Agents.ListAgentsAsync();
+        var primaries = projectId == null ? [] : agents.Where(a => !AgentOverrides.IsOverride(a)).ToDictionary(a => a.Id, a => AgentOverrides.Effective(a, agents, projectId).ProviderId);
         s.Pump.Post(() =>
         {
             Items.Clear(); _byId.Clear(); Selected = null;
+            _primaryProviders = primaries;
+            foreach (var session in sessions) OnSessionChanged(session);
             foreach (var t in all) { var vm = new TaskItemViewModel { Id = t.Id }; vm.Update(t, owner.AgentName(t.AgentId)); _byId[t.Id] = vm; Items.Add(vm); }
             foreach (var vm in Items) Apply(vm, vm.Record); // second pass: wait details name other tasks
             Recount();
         });
     }
+
+    /// <summary>Must see a worker session before the task change that names it.</summary>
+    public void OnSessionChanged(AgentSessionRecord session) => _sessionProviders[session.Id] = session.ProviderId;
 
     public void OnTaskChanged(TaskRecord t)
     {
@@ -114,8 +126,13 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
             var open = t.DependsOn.Select(d => _byId.GetValueOrDefault(d)).Where(d => d is { IsDone: false }).Select(d => $"\"{(d!.Title.Length <= 60 ? d.Title : d.Title[..59] + "…")}\"").ToList();
             if (open.Count > 0) detail = $"Waits for {string.Join(", ", open)} to complete.";
         }
-        vm.Update(t, owner.AgentName(t.AgentId), label, detail);
+        vm.Update(t, owner.AgentName(t.AgentId), label, detail, FallbackProviderOf(t));
     }
+
+    /// <summary>The provider of the task's current worker session when it is not the agent's primary one, otherwise null.</summary>
+    private string? FallbackProviderOf(TaskRecord t) =>
+        t.WorkerSessionId != null && _sessionProviders.TryGetValue(t.WorkerSessionId, out var provider) && _primaryProviders.TryGetValue(t.AgentId, out var primary)
+            && !string.Equals(provider, primary, StringComparison.OrdinalIgnoreCase) ? provider : null;
 
     private void Recount()
     {
@@ -175,7 +192,7 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
         if (attempts.Count > 0)
         {
             md.AppendLine("#### Attempts").AppendLine();
-            foreach (var a in attempts) md.AppendLine($"- #{a.Number} {a.State} · started {a.StartedAt.ToLocalTime():HH:mm:ss}{(a.FinishedAt is { } f ? $" · finished {f.ToLocalTime():HH:mm:ss}" : "")}{(a.ProcessId is { } pid ? $" · pid {pid}" : "")}{(a.Error != null ? " · " + a.Error : "")}");
+            foreach (var a in attempts) md.AppendLine($"- #{a.Number} {(a.LimitCut ? "cut off by usage limit" : a.State.ToString())}{await ProviderAndModelAsync(a)} · started {a.StartedAt.ToLocalTime():HH:mm:ss}{(a.FinishedAt is { } f ? $" · finished {f.ToLocalTime():HH:mm:ss}" : "")}{(a.ProcessId is { } pid ? $" · pid {pid}" : "")}{(a.Error != null ? " · " + a.Error : "")}");
             md.AppendLine();
         }
         md.AppendLine("#### State history").AppendLine();
@@ -194,6 +211,12 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
             CanInterrupt = st is TaskState.Running or TaskState.WaitingForApproval or TaskState.WaitingForInput;
             HasWorkerSession = t.WorkerSessionId != null;
         });
+    }
+
+    private async Task<string> ProviderAndModelAsync(TaskAttempt a)
+    {
+        if (a.LocalSessionId == null || await s.Sessions.GetSessionAsync(a.LocalSessionId) is not { } session) return "";
+        return $" · {session.ProviderId}{(string.IsNullOrEmpty(session.Model) ? "" : " · " + session.Model)}";
     }
 
     private static string Cell(string v) => v.Replace("|", "\\|").ReplaceLineEndings(" ");

@@ -25,6 +25,8 @@ public sealed partial class ProviderInfoViewModel(IAgentProvider provider) : Obs
     public ObservableCollection<string> Models { get; } = [];
     [ObservableProperty] private string _status = "Not checked yet.";
     [ObservableProperty] private bool _isOk;
+    /// <summary>Until when a usage limit blocks the provider. Empty while it is free.</summary>
+    [ObservableProperty] private string _limitText = "";
     public IReadOnlyList<ModelInfo> ModelInfos { get; set; } = [];
 }
 
@@ -210,7 +212,7 @@ public sealed partial class TeamEditorItem : ObservableObject
 }
 
 /// <summary>Settings, provider information and the role/team editors.</summary>
-public sealed partial class SettingsViewModel : ObservableObject
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _s; private readonly MainViewModel _main;
     private readonly Dictionary<string, IReadOnlyList<ModelInfo>> _models = new();
@@ -226,7 +228,21 @@ public sealed partial class SettingsViewModel : ObservableObject
         _theme = c.Theme; _toastsEnabled = c.ToastsEnabled; _toastSeconds = c.ToastSeconds; _toastMinSeverity = c.ToastMinSeverity;
         foreach (var p in services.Providers.All) Providers.Add(new ProviderInfoViewModel(p));
         ProjectName = main.SelectedProject?.Name;
+        services.Limits.Changed += OnProviderLimitChanged;
+        foreach (var info in Providers) UpdateLimitText(info);
     }
+
+    /// <summary>Releases the subscription to the application-wide limit tracker; called when the settings window closes.</summary>
+    public void Dispose() => _s.Limits.Changed -= OnProviderLimitChanged;
+
+    /// <summary>Raised on any thread; the block is read on the UI thread so that the latest state wins.</summary>
+    private void OnProviderLimitChanged(string providerId) => _s.Pump.Post(() =>
+    {
+        foreach (var info in Providers.Where(p => string.Equals(p.Provider.Id, providerId, StringComparison.OrdinalIgnoreCase))) UpdateLimitText(info);
+    });
+
+    private void UpdateLimitText(ProviderInfoViewModel info) => info.LimitText = _s.Limits.BlockedUntil(info.Provider.Id) is { } until
+        ? $"At usage limit until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
 
     public ObservableCollection<ProviderInfoViewModel> Providers { get; } = [];
     public ObservableCollection<AgentEditorItem> Agents { get; } = [];
@@ -349,6 +365,8 @@ public sealed partial class SettingsViewModel : ObservableObject
     /// <summary>After a row changed its provider: model and effort of the old provider are cleared unless the new one offers them too.</summary>
     internal void DropUnoffered(FallbackRowViewModel row)
     {
+        // Without a model list (still loading, or the check failed) nothing shows that the provider lacks the value.
+        if (ModelsOf(row.ProviderId).Count == 0) return;
         if (!string.IsNullOrWhiteSpace(row.Model) && FindModel(row.ProviderId, row.Model) == null) row.Model = "";
         if (!string.IsNullOrWhiteSpace(row.Effort) && !row.EffortOptions.Contains(row.Effort.Trim())) row.Effort = "";
     }
