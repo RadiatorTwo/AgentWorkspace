@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Permissions;
@@ -499,7 +500,9 @@ public class CodexAdapterTests
     [InlineData(3)] // failed turn without a preceding error notification
     public void Codex_usage_limit_error_without_window_data_reports_status_from_text(int skip)
     {
-        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Skip(skip));
+        // The mapper reads the real clock; a retry time that has just passed would give no reset time.
+        var retryAt = DateTime.Now.AddHours(1).ToString("h:mm tt", CultureInfo.InvariantCulture);
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Skip(skip).Select(l => l.Replace("10:34 PM", retryAt)));
         var status = Assert.IsType<UsageLimitStatus>(ev[0]);
         Assert.Equal("", status.Scope);
         Assert.True(status.Reached);
@@ -535,6 +538,18 @@ public class CodexAdapterTests
         Assert.Equal(At(27, 22, 34), CodexEventMapper.ParseRetryTime(LimitText, At(26, 23, 0), zone));
         Assert.Null(CodexEventMapper.ParseRetryTime("try again later", At(26, 22, 4), zone));
         Assert.Null(CodexEventMapper.ParseRetryTime("try again at Dec 28th, 2026 10:34 PM.", At(26, 22, 4), zone));
+    }
+
+    [Theory]
+    [InlineData("10:34 PM", "2026-12-26T22:34:03+01:00", null)]
+    [InlineData("10:34 PM", "2026-12-26T22:38:59+01:00", null)]
+    [InlineData("10:34 PM", "2026-12-26T22:40:00+01:00", "2026-12-27T22:34:00+01:00")]
+    [InlineData("11:59 PM", "2026-12-27T00:01:00+01:00", null)]
+    public void ParseRetryTime_gives_nothing_for_a_time_that_has_just_passed(string time, string now, string? expected)
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("test", TimeSpan.FromHours(1), "test", "test");
+        var parsed = CodexEventMapper.ParseRetryTime($"try again at {time}.", DateTimeOffset.Parse(now, CultureInfo.InvariantCulture), zone);
+        Assert.Equal(expected == null ? null : DateTimeOffset.Parse(expected, CultureInfo.InvariantCulture), parsed);
     }
 }
 

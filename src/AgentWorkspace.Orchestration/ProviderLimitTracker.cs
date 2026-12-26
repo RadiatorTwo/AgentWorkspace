@@ -20,6 +20,8 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
     }
 
     private const string ErrorScope = "error";
+    /// <summary>Scope of a status whose reset time a provider mapper read from an error message.</summary>
+    private const string TextScope = "";
     private static readonly TimeSpan MaxPlausibleReset = TimeSpan.FromDays(8);
     /// <summary>Timers do not count time the machine spends asleep, so long waits re-check the clock at this interval.</summary>
     private static readonly TimeSpan MaxTimerStep = TimeSpan.FromMinutes(1);
@@ -86,14 +88,14 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         RaiseChanged(providerId);
     }
 
-    /// <summary>Clears the scope and the error block: that one has no status of its own that could clear it.</summary>
+    /// <summary>Clears the scope and the blocks derived from errors: those have no status of their own that could clear them.</summary>
     private void Clear(string providerId, string scope)
     {
         var cleared = false;
         lock (_gate)
         {
             if (!_blocks.TryGetValue(providerId, out var scopes)) return;
-            foreach (var key in new[] { scope, ErrorScope })
+            foreach (var key in new[] { scope, TextScope, ErrorScope })
             {
                 if (!scopes.Remove(key, out var block)) continue;
                 block.Timer?.Dispose();
@@ -124,11 +126,14 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         RaiseChanged(providerId);
     }
 
-    /// <summary>A failing handler must neither break a session's event loop nor, on a timer thread, end the process.</summary>
+    /// <summary>A failing handler must not break a session's event loop, hide the event from later handlers or, on a timer thread, end the process.</summary>
     private void RaiseChanged(string providerId)
     {
-        try { Changed?.Invoke(providerId); }
-        catch (Exception ex) { Console.Error.WriteLine("event handler failed: " + ex); }
+        foreach (var handler in Changed?.GetInvocationList() ?? [])
+        {
+            try { ((Action<string>)handler)(providerId); }
+            catch (Exception ex) { Console.Error.WriteLine("event handler failed: " + ex); }
+        }
     }
 
     private static string LocalTime(DateTimeOffset at, DateTimeOffset now)

@@ -113,6 +113,16 @@ public sealed class ProviderLimitTrackerTests : IDisposable
     }
 
     [Fact]
+    public void Not_reached_status_clears_a_block_taken_from_the_error_text()
+    {
+        // Codex reports a limit it only knows from the message with an empty scope, its windows with their limit id.
+        _tracker.Report("p", Reached("", Now.AddHours(5)));
+        _tracker.Report("p", NotReached("codex"));
+        Assert.Null(_tracker.BlockedUntil("p"));
+        Assert.Equal(["p", "p"], _changed);
+    }
+
+    [Fact]
     public void Limit_error_alone_blocks_for_the_cooldown()
     {
         _tracker.ReportLimitError("p");
@@ -146,13 +156,22 @@ public sealed class ProviderLimitTrackerTests : IDisposable
     }
 
     [Fact]
-    public void Changed_is_raised_outside_the_lock_and_a_throwing_handler_does_not_reach_the_caller()
+    public void Changed_is_raised_outside_the_lock()
     {
         var readable = false;
         _tracker.Changed += p => readable = Task.Run(() => _tracker.BlockedUntil(p)).Wait(TimeSpan.FromSeconds(5));
-        _tracker.Changed += _ => throw new InvalidOperationException("handler");
         _tracker.ReportLimitError("p");
         Assert.True(readable);
+    }
+
+    [Fact]
+    public void Throwing_handler_reaches_neither_the_caller_nor_later_handlers()
+    {
+        var later = new List<string>();
+        _tracker.Changed += _ => throw new InvalidOperationException("handler");
+        _tracker.Changed += later.Add;
+        _tracker.ReportLimitError("p");
+        Assert.Equal(["p"], later);
     }
 
     [Fact]

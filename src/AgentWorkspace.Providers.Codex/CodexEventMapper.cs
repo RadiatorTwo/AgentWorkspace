@@ -150,17 +150,19 @@ public static partial class CodexEventMapper
             ? new UsageLimitStatus("", true, ParseRetryTime(message, DateTimeOffset.UtcNow, TimeZoneInfo.Local), "")
             : null;
 
-    /// <summary>Next occurrence after <paramref name="now"/> of the local time in "try again at h:mm AM/PM"; null for any other form.</summary>
+    /// <summary>The message cuts the reset time to the minute, so a limit hit right at the reset names a time that has just passed, not tomorrow's.</summary>
+    private static readonly TimeSpan JustPassed = TimeSpan.FromMinutes(5);
+
+    /// <summary>Next occurrence after <paramref name="now"/> of the local time in "try again at h:mm AM/PM"; null for any other form or a time that has just passed.</summary>
     public static DateTimeOffset? ParseRetryTime(string message, DateTimeOffset now, TimeZoneInfo zone)
     {
         var match = RetryTime().Match(message);
         if (!match.Success || !TimeOnly.TryParseExact($"{match.Groups[1].Value} {match.Groups[2].Value.ToUpperInvariant()}", "h:mm tt", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
             return null;
-        var local = TimeZoneInfo.ConvertTime(now, zone).Date + time.ToTimeSpan();
-        var next = new DateTimeOffset(local, zone.GetUtcOffset(local));
-        if (next > now) return next;
-        local = local.AddDays(1);
-        return new DateTimeOffset(local, zone.GetUtcOffset(local));
+        DateTimeOffset At(DateTime local) => new(local, zone.GetUtcOffset(local));
+        var today = TimeZoneInfo.ConvertTime(now, zone).Date + time.ToTimeSpan();
+        var (last, next) = At(today) > now ? (At(today.AddDays(-1)), At(today)) : (At(today), At(today.AddDays(1)));
+        return now - last <= JustPassed ? null : next;
     }
 
     [GeneratedRegex(@"try again at (\d{1,2}:\d{2})\s*([ap]m)\b", RegexOptions.IgnoreCase)]
