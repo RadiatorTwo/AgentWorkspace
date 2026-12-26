@@ -234,8 +234,6 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         try
         {
             var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false) ?? throw new InvalidOperationException("workflow missing");
-            // Without a conversation to resume the worker knows nothing of the task this one follows up on. That includes a session that never got to start.
-            var continuesTaskId = session?.ProviderSessionId == null ? t.ContinuesTaskId : null;
             if (session == null)
             {
                 var now = clock.UtcNow;
@@ -255,7 +253,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             running = running with { AttemptCount = attempt.Number };
             events.RaiseTaskChanged(running);
             if (cut != null) notify.Notify(NotificationSeverity.Warning, "Task restarted after usage limit", $"{t.Title}: {cutProvider ?? "unknown"} → {agent.ProviderId}", agent.ProviderId);
-            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null, continuesTaskId));
+            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null));
         }
         catch (Exception ex)
         {
@@ -265,8 +263,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         }
     }
 
-    /// <param name="continuesTaskId">The task whose context the prompt must contain, or null if there is none or the session already has it.</param>
-    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut, string? continuesTaskId)
+    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut)
     {
         var timeoutReason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted";
         var observed = new HashSet<string>(PathCanonicalizer.Comparer);
@@ -286,8 +283,10 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var prereqs = new List<(TaskRecord, TaskResult?)>();
             foreach (var d in t.DependsOn)
                 if (await store.GetTaskAsync(d).ConfigureAwait(false) is { } dt) prereqs.Add((dt, await store.GetLatestResultAsync(d).ConfigureAwait(false)));
+            // Only the source task's own session surely knows what a follow-up refers to. Any other gets it as text, on a retry again: a provider
+            // session ID does not prove that an earlier prompt was received.
             (TaskRecord, TaskResult?)? continues = null;
-            if (continuesTaskId != null && await store.GetTaskAsync(continuesTaskId).ConfigureAwait(false) is { } source)
+            if (t.ContinuesTaskId != null && await store.GetTaskAsync(t.ContinuesTaskId).ConfigureAwait(false) is { } source && source.WorkerSessionId != session.Id)
                 continues = (source, await store.GetLatestResultAsync(source.Id).ConfigureAwait(false));
             var prompt = Prompts.WorkerTask(t, prereqs, afterLimitCut, continues);
             await live.AppendAsync(session.Id, MessageRole.Orchestrator, "message", prompt).ConfigureAwait(false);
@@ -352,17 +351,16 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 // A stop that was asked for, or the time limit, wins over the usage limit.
                 if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
                 else if (entry.UserInterrupt) { finalState = TaskState.Interrupted; status = "interrupted"; reason = "interrupted by the user"; }
-                else if (entry.TimedOut)
-                {
-                    reason = timeoutReason;
-                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
-                }
+                else if (entry.TimedOut) reason = timeoutReason;
                 else
                 {
                     reason = $"usage limit reached on {agent.ProviderId}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
                     notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.UsageLimit}", reason, agent.ProviderId);
                 }
             }
+            // The provider's limit error raised no notification because the task might have been restarted. Providers report a turn that was asked to
+            // stop as interrupted, so this does not depend on limitCut.
+            if (limitError && reason == timeoutReason) notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
             observed.UnionWith(await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false));
             var (summary, evidence, files, verification, limitations) = ResultParser.Parse(finalText);
             if (status != "completed" && reason != null) summary = summary.Length > 0 ? $"{reason}\n\n{summary}" : reason;

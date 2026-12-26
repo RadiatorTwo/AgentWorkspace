@@ -45,7 +45,7 @@ public static class Prompts
     }
 
     /// <param name="afterLimitCut">The previous attempt was cut off by a usage limit.</param>
-    /// <param name="continues">The task this one follows up on, when its session cannot be continued.</param>
+    /// <param name="continues">The task this one follows up on, when it does not run in the session of that task.</param>
     public static string WorkerTask(TaskRecord t, IReadOnlyList<(TaskRecord Task, TaskResult? Result)> prerequisites, bool afterLimitCut = false, (TaskRecord Task, TaskResult? Result)? continues = null)
     {
         var sb = new StringBuilder();

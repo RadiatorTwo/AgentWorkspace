@@ -320,11 +320,11 @@ public class FallbackSchedulerTests
     // ---------------------------------------------------------------- restart after a usage limit
 
     /// <summary>A turn that the provider ends because of its usage limit.</summary>
-    private static async IAsyncEnumerable<AgentEvent> LimitCut()
+    private static async IAsyncEnumerable<AgentEvent> LimitCut(TurnOutcome outcome = TurnOutcome.Failed)
     {
         await Task.Yield();
         yield return new ProviderError(ProviderErrorKind.UsageLimit, "limit");
-        yield return new TurnCompleted(TurnOutcome.Failed, "", "limit");
+        yield return new TurnCompleted(outcome, "", "limit");
     }
 
     /// <summary>"dev" runs on mockw, which cuts every turn off, with mockw2 as fallback.</summary>
@@ -591,14 +591,14 @@ public class FallbackSchedulerTests
         }
     }
 
-    /// <summary>Runs until the turn is asked to stop, then ends it with the limit error instead of as interrupted.</summary>
-    private static async IAsyncEnumerable<AgentEvent> LimitCutOnceStopped(TaskCompletionSource started, [EnumeratorCancellation] CancellationToken ct)
+    /// <summary>Runs until the turn is asked to stop, then ends it with the limit error.</summary>
+    private static async IAsyncEnumerable<AgentEvent> LimitCutOnceStopped(TaskCompletionSource started, [EnumeratorCancellation] CancellationToken ct, TurnOutcome outcome = TurnOutcome.Failed)
     {
         var stop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var reg = ct.Register(stop.SetResult);
         started.TrySetResult();
         await stop.Task;
-        await foreach (var e in LimitCut()) yield return e;
+        await foreach (var e in LimitCut(outcome)) yield return e;
     }
 
     [Fact]
@@ -767,13 +767,15 @@ public class FallbackSchedulerTests
         public void FireOnlyTimer() => Assert.Single(_timers)();
     }
 
-    [Fact]
-    public async Task Timeout_wins_over_a_limit_cut_and_raises_an_error()
+    [Theory]
+    [InlineData(TurnOutcome.Failed)]
+    [InlineData(TurnOutcome.Interrupted)] // what the real mappers report for any end of a turn that was asked to stop
+    public async Task Timeout_wins_over_a_limit_cut_and_raises_an_error(TurnOutcome outcome)
     {
         var timers = new ManualTimers();
         await using var h = await TestHost.StartAsync(services: s => s.AddSingleton<TimeProvider>(timers));
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        h.Worker.Handler = (_, _, ct) => LimitCutOnceStopped(started, ct);
+        h.Worker.Handler = (_, _, ct) => LimitCutOnceStopped(started, ct, outcome);
         await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2")] });
         var (_, _, token) = await h.OpenCoordinatorAsync();
         var id = await DelegateAsync(h, token, "dev", "A");
@@ -784,6 +786,31 @@ public class FallbackSchedulerTests
         lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Error, "dev: Timeout", t.StateReason), Assert.Single(h.Sink.Items, i => i.Severity == NotificationSeverity.Error));
         await IdleAsync(h);
         Assert.Equal(0, h.Worker2.TurnCount);
+    }
+
+    [Fact]
+    public async Task Timeout_without_a_limit_error_raises_no_error()
+    {
+        var timers = new ManualTimers();
+        await using var h = await TestHost.StartAsync(services: s => s.AddSingleton<TimeProvider>(timers));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Worker.Handler = StatusThenWait;
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = await DelegateAsync(h, token, "dev", "A");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
+        timers.FireOnlyTimer();
+        var t = await h.WaitForStateAsync(id, TaskState.Failed);
+        Assert.Equal("task timeout of 120 minutes exceeded; the turn was interrupted", t.StateReason);
+        await IdleAsync(h);
+        lock (h.Sink.Items) Assert.DoesNotContain(h.Sink.Items, i => i.Severity == NotificationSeverity.Error);
+
+        // The status alone blocks the provider but does not end the turn, and no error of the provider was held back.
+        async IAsyncEnumerable<AgentEvent> StatusThenWait(MockSession s, string prompt, [EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return new UsageLimitStatus("t", true, DateTimeOffset.UtcNow.AddHours(1), "");
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
     }
 
     [Fact]
@@ -977,6 +1004,52 @@ public class FallbackSchedulerTests
         await h.WaitForStateAsync(id, TaskState.Completed);
         // The task has a session record by now, but nothing was ever said in it.
         AssertHasSourceContext(Assert.Single(Assert.Single(h.Worker2.Sessions).Prompts));
+    }
+
+    [Fact]
+    public async Task Follow_up_that_failed_in_its_fresh_session_gets_the_source_context_again_on_retry()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: false, new AgentFallback("mockw2"));
+        await using var _ = h;
+        Block(h, "mockw", TimeSpan.FromHours(1));
+        h.Worker2.Handler = (_, _, _) => h.Worker2.TurnCount == 1 ? Fail() : DidA();
+        var id = await FollowUpAsync(h, token, source);
+        var failed = await h.WaitForStateAsync(id, TaskState.Failed);
+        await IdleAsync(h);
+        await h.Scheduler.RetryAsync(id, null, userDecision: true);
+        var t = await h.WaitForStateAsync(id, TaskState.Completed);
+        // The session has a provider ID, but that does not prove that its first prompt ever reached the model.
+        Assert.Equal(failed.WorkerSessionId, t.WorkerSessionId);
+        var sessions = h.Worker2.Sessions.ToArray();
+        Assert.Equal(2, sessions.Length);
+        Assert.NotNull(sessions[1].Options.ResumeProviderSessionId);
+        Assert.All(sessions, s => AssertHasSourceContext(Assert.Single(s.Prompts)));
+
+        static async IAsyncEnumerable<AgentEvent> Fail()
+        {
+            await Task.Yield();
+            yield return new TurnCompleted(TurnOutcome.Failed, "", "broken");
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Follow_up_leaves_a_session_provider_that_cannot_enforce_the_policy(bool stillInChain)
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: true, new AgentFallback("mockw2"));
+        await using var _ = h;
+        Unblock(h, "mockw");
+        if (!stillInChain) await SetAgentAsync(h, h.Agent("dev"));
+        h.Worker2.Unenforceable.Add(Unenforceable);
+        var t = await h.WaitForStateAsync(await FollowUpAsync(h, token, source), TaskState.Completed, TaskState.Failed);
+        Assert.Equal((TaskState.Completed, null), (t.State, t.StateReason));
+        Assert.Equal("mockw", await ProviderOfAsync(h, t));
+        Assert.NotEqual(source.WorkerSessionId, t.WorkerSessionId);
+        Assert.Equal(1, h.Worker2.TurnCount); // the source task only
+        var session = Assert.Single(h.Worker.Sessions);
+        Assert.Null(session.Options.ResumeProviderSessionId);
+        AssertHasSourceContext(Assert.Single(session.Prompts));
     }
 
     [Fact]
