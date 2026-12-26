@@ -540,3 +540,22 @@ public class MarkdownViewTests(HeadlessFixture ui)
         window.Close();
     });
 }
+
+public class ToolSummaryTests
+{
+    [Fact]
+    public void Tool_calls_are_summarized_by_what_they_act_on_instead_of_raw_json()
+    {
+        var S = AgentWorkspace.Desktop.ViewModels.ToolSummary.Of;
+        // The shape reported in the activity feed: escaped JSON around a PowerShell launcher.
+        Assert.Equal("shell: Get-Date; Get-Process -Name x",
+            S("shell", "{\"command\":\"\\u0022C:\\\\Users\\\\me\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\Microsoft.PowerShell_8wekyb3d8bbwe\\\\pwsh.exe\\u0022 -Command \\u0027Get-Date;\\n Get-Process -Name x\\u0027\"}"));
+        Assert.Equal("shell: cargo test", S("shell", "{\"command\":[\"bash\",\"-lc\",\"cargo test\"]}"));
+        Assert.Equal("Bash: git status", S("Bash", "{\"command\":\"git status\",\"description\":\"Show status\"}"));   // not a launcher: unchanged
+        Assert.Equal("Read: C:\\src\\a.cs", S("Read", "{\"file_path\":\"C:\\\\src\\\\a.cs\",\"limit\":20}"));
+        Assert.Equal("Grep: TODO in src", S("Grep", "{\"pattern\":\"TODO\",\"path\":\"src\"}"));
+        Assert.Equal("mcp__x__do: id=7, force=true", S("mcp__x__do", "{\"id\":7,\"force\":true,\"nested\":{}}"));
+        Assert.Equal("Tool", S("Tool", "{}"));
+        Assert.Equal("Tool: {\"command\":\"cut off", S("Tool", "{\"command\":\"cut off"));   // clipped input is not valid JSON
+    }
+}

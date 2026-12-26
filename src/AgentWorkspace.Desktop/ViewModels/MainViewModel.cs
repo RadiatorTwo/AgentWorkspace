@@ -256,7 +256,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             case TurnStarted: Activity.Add(e.Event.At, who, "turn started"); break;
             case TurnCompleted t: Activity.Add(t.At, who, $"turn {t.Outcome.ToString().ToLowerInvariant()}{(string.IsNullOrEmpty(t.Error) ? "" : ": " + t.Error)}", t.Outcome == TurnOutcome.Failed); break;
-            case ToolCallStarted t: Activity.Add(t.At, who, $"tool {t.ToolName} {t.InputJson.ReplaceLineEndings(" ")}"); break;
+            case ToolCallStarted t: Activity.Add(t.At, who, ToolSummary.Of(t.ToolName, t.InputJson)); break;
             case ToolCallCompleted { IsError: true } t: Activity.Add(t.At, who, $"tool {t.ToolName} failed", true); break;
             case FileOperationObserved f: Activity.Add(f.At, who, $"{f.Operation} {f.Path}"); break;
             case ApprovalRequested a: Activity.Add(a.At, who, $"approval requested: {a.ToolName} — {a.Summary}"); break;

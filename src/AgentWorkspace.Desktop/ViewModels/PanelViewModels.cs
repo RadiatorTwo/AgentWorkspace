@@ -215,6 +215,64 @@ public sealed class ActivityViewModel
     public void Clear() => Items.Clear();
 }
 
+/// <summary>One readable line for a tool call: the tool and what it acts on, instead of the raw input JSON.</summary>
+public static partial class ToolSummary
+{
+    private static readonly string[] Primary = ["command", "cmd", "file_path", "notebook_path", "pattern", "path", "url", "query", "description", "prompt"];
+
+    public static string Of(string toolName, string inputJson)
+    {
+        var detail = Detail(inputJson);
+        return detail.Length == 0 ? toolName : $"{toolName}: {detail}";
+    }
+
+    private static string Detail(string inputJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(inputJson);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return OneLine(root.ValueKind == JsonValueKind.String ? root.GetString() ?? "" : root.GetRawText());
+            foreach (var name in Primary)
+            {
+                if (!root.TryGetProperty(name, out var v)) continue;
+                var text = Text(v);
+                if (text.Length == 0) continue;
+                if (name is "command" or "cmd") text = Unwrap(text);
+                else if (name == "pattern" && root.TryGetProperty("path", out var p) && Text(p) is { Length: > 0 } dir) text += " in " + dir;
+                return OneLine(text);
+            }
+            // No well-known field: list the simple arguments.
+            return OneLine(string.Join(", ", root.EnumerateObject().Where(p => p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False).Select(p => $"{p.Name}={Text(p.Value)}")));
+        }
+        catch (JsonException) { return OneLine(inputJson); }   // clipped or non-JSON input is shown as it is
+    }
+
+    private static string Text(JsonElement v) => v.ValueKind switch
+    {
+        JsonValueKind.String => v.GetString() ?? "",
+        JsonValueKind.Array => string.Join(" ", v.EnumerateArray().Select(Text)),
+        JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => v.GetRawText(),
+        _ => "",
+    };
+
+    /// <summary>Drops a leading shell launcher ("…\pwsh.exe" -Command '…', bash -lc "…") so the actual command is visible.</summary>
+    private static string Unwrap(string command)
+    {
+        var m = ShellWrapper().Match(command);
+        if (!m.Success) return command;
+        var inner = m.Groups[1].Value.Trim();
+        if (inner.Length >= 2 && inner[0] is '\'' or '"' && inner[^1] == inner[0]) inner = inner[1..^1];
+        return inner.Length > 0 ? inner : command;
+    }
+
+    private static string OneLine(string s) => Whitespace().Replace(s, " ").Trim();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*(?:""[^""]*""|'[^']*'|\S+)(?<=\b(?:pwsh|powershell|bash|zsh|sh|cmd)(?:\.exe)?[""']?)(?:\s+-(?:NoProfile|NoLogo|NonInteractive))*\s+(?:-Command|-c|-lc|/c)\s+(.+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline)]
+    private static partial System.Text.RegularExpressions.Regex ShellWrapper();
+    [System.Text.RegularExpressions.GeneratedRegex(@"\s+")] private static partial System.Text.RegularExpressions.Regex Whitespace();
+}
+
 public sealed record OutputLine(string Time, string Source, string Text, bool IsError);
 
 /// <summary>Command output, provider diagnostics and the application log, in one bounded buffer.</summary>
