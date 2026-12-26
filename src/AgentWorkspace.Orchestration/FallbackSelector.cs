@@ -56,10 +56,11 @@ public static class FallbackSelector
 
     private static bool SameProvider(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Local time of a limit reset: "14:30" today, "Mon 14:30" on another day.</summary>
+    /// <summary>Local time of a limit reset: "14:30" today, "Mon 14:30" within the next days, "Sat 02 Jan 14:30" from a week on.</summary>
     public static string FormatUntil(DateTimeOffset until, DateTimeOffset now)
     {
         var local = until.ToLocalTime();
-        return local.ToString(local.Date == now.ToLocalTime().Date ? "HH:mm" : "ddd HH:mm", CultureInfo.InvariantCulture);
+        var days = (local.Date - now.ToLocalTime().Date).Days;
+        return local.ToString(days == 0 ? "HH:mm" : days < 7 ? "ddd HH:mm" : "ddd dd MMM HH:mm", CultureInfo.InvariantCulture);
     }
 }

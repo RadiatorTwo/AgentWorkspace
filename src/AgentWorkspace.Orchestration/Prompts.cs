@@ -44,7 +44,9 @@ public static class Prompts
         return sb.ToString();
     }
 
-    public static string WorkerTask(TaskRecord t, IReadOnlyList<(TaskRecord Task, TaskResult? Result)> prerequisites)
+    /// <param name="afterLimitCut">The previous attempt was cut off by a usage limit.</param>
+    /// <param name="continues">The task this one follows up on, when its session cannot be continued.</param>
+    public static string WorkerTask(TaskRecord t, IReadOnlyList<(TaskRecord Task, TaskResult? Result)> prerequisites, bool afterLimitCut = false, (TaskRecord Task, TaskResult? Result)? continues = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"[ORCHESTRATOR] Delegated task {t.Id}");
@@ -60,6 +62,8 @@ public static class Prompts
             foreach (var (pt, pr) in prerequisites)
                 sb.AppendLine($"- {pt.Id} \"{pt.Title}\": {Clip(pr?.Summary ?? "(no result)", 3000)}");
         }
+        if (afterLimitCut)
+            sb.AppendLine().AppendLine("## Previous attempt").AppendLine("A previous attempt at this task was cut off by a provider usage limit and may have left partial changes. Inspect the current state of the files before continuing.");
         sb.AppendLine().AppendLine("Finish with the JSON report block described in your instructions.");
         return sb.ToString();
     }
@@ -68,7 +72,7 @@ public static class Prompts
     {
         var o = new JsonObject
         {
-            ["task_id"] = t.Id, ["title"] = t.Title, ["agent"] = agentName, ["state"] = t.State.ToString(), ["attempt"] = t.AttemptCount,
+            ["task_id"] = t.Id, ["title"] = t.Title, ["agent"] = agentName, ["state"] = t.State.ToString(), ["attempt"] = t.CountedAttempts,
             ["is_review"] = t.IsReview,
         };
         if (t.ReviewOfTaskId != null) o["review_of_task_id"] = t.ReviewOfTaskId;

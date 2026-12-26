@@ -74,4 +74,20 @@ public class FallbackPersistenceTests
         Assert.Equal(1, t.CountedAttempts);
         Assert.Equal("t0", t.ContinuesTaskId);
     }
+
+    [Fact]
+    public async Task Transition_with_expected_states_is_refused_from_any_other_state()
+    {
+        await using var h = await TestHost.StartAsync();
+        await NewRunningTaskAsync(h);
+        // Running -> Queued is legal in general; the caller that saw the task Paused must still not requeue it.
+        var before = (await h.Tasks.ListTransitionsAsync("t1")).Count;
+        var ex = await Assert.ThrowsAsync<IllegalTransitionException>(() => h.Tasks.TransitionAsync("t1", TaskState.Queued, expectedFrom: [TaskState.Paused]));
+        Assert.Equal((TaskState.Running, TaskState.Queued), (ex.From, ex.To));
+        Assert.Equal(TaskState.Running, (await h.Tasks.GetTaskAsync("t1"))!.State);
+        Assert.Equal(before, (await h.Tasks.ListTransitionsAsync("t1")).Count);
+        // An expected state does not make an illegal transition legal.
+        await Assert.ThrowsAsync<IllegalTransitionException>(() => h.Tasks.TransitionAsync("t1", TaskState.Paused, expectedFrom: [TaskState.Running]));
+        Assert.Equal(TaskState.Queued, (await h.Tasks.TransitionAsync("t1", TaskState.Queued, expectedFrom: [TaskState.Paused, TaskState.Running])).State);
+    }
 }

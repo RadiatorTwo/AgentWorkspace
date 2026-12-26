@@ -171,7 +171,8 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
 
     private async Task TryTransitionAsync(string taskId, TaskState to, string? reason)
     {
-        try { events.RaiseTaskChanged(await tasks.TransitionAsync(taskId, to, reason).ConfigureAwait(false)); }
+        // Only while the turn is live: a late approval answer must not mark a task as running that a usage limit has put back in the queue.
+        try { events.RaiseTaskChanged(await tasks.TransitionAsync(taskId, to, reason, expectedFrom: TaskStateMachine.ActiveStates).ConfigureAwait(false)); }
         catch (IllegalTransitionException) { /* task already left the expected state */ }
         catch (KeyNotFoundException) { }
     }

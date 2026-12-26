@@ -24,7 +24,10 @@ public static class TaskStateMachine
     public static bool IsTerminal(TaskState s) => s is TaskState.Completed or TaskState.Failed or TaskState.Cancelled or TaskState.Interrupted;
 
     /// <summary>States in which a provider turn is (or may be) live.</summary>
-    public static bool IsActive(TaskState s) => s is TaskState.Running or TaskState.WaitingForApproval or TaskState.WaitingForInput;
+    public static IReadOnlyCollection<TaskState> ActiveStates { get; } = [TaskState.Running, TaskState.WaitingForApproval, TaskState.WaitingForInput];
+
+    /// <summary>Whether <paramref name="s"/> is one of the <see cref="ActiveStates"/>.</summary>
+    public static bool IsActive(TaskState s) => ActiveStates.Contains(s);
 
     public static IReadOnlyDictionary<TaskState, TaskState[]> Transitions => Legal;
 }

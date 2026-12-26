@@ -89,10 +89,10 @@ public sealed class TaskStore(Database db, IClock clock) : ITaskStore
     public Task<IReadOnlyList<TaskRecord>> ListTasksInStatesAsync(params TaskState[] states) => db.ReadAsync<IReadOnlyList<TaskRecord>>(c =>
         QueryTasks(c, null, "t.state IN (" + string.Join(",", states.Select(s => $"'{s}'")) + ")"));
 
-    public Task<TaskRecord> TransitionAsync(string taskId, TaskState to, string? reason = null, Func<TaskRecord, TaskRecord>? mutate = null) => db.WriteAsync((c, tx) =>
+    public Task<TaskRecord> TransitionAsync(string taskId, TaskState to, string? reason = null, Func<TaskRecord, TaskRecord>? mutate = null, IReadOnlyCollection<TaskState>? expectedFrom = null) => db.WriteAsync((c, tx) =>
     {
         var t = QueryTasks(c, tx, "t.id=$id", ("$id", taskId)).FirstOrDefault() ?? throw new KeyNotFoundException($"Task {taskId} not found.");
-        if (!TaskStateMachine.CanTransition(t.State, to)) throw new IllegalTransitionException(taskId, t.State, to);
+        if (!TaskStateMachine.CanTransition(t.State, to) || expectedFrom?.Contains(t.State) == false) throw new IllegalTransitionException(taskId, t.State, to);
         var now = clock.UtcNow;
         var from = t.State;
         var n = t with { State = to, StateReason = reason, UpdatedAt = now };
