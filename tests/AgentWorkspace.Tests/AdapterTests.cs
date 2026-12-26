@@ -407,6 +407,93 @@ public class CodexAdapterTests
         var ex = Assert.ThrowsAsync<ProviderException>(() => provider.StartSessionAsync(o, default)).Result;
         Assert.Equal(ProviderErrorKind.Unsupported, ex.Kind);
     }
+
+    private const string LimitText = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 10:34 PM.";
+
+    private static List<AgentEvent> MapLines(IEnumerable<string> lines)
+    {
+        var state = new CodexMapperState();
+        return lines.SelectMany(l =>
+        {
+            var n = JsonDocument.Parse(l).RootElement;
+            return CodexEventMapper.Map(n.GetProperty("method").GetString()!, n.GetProperty("params"), state).ToList();
+        }).ToList();
+    }
+
+    [Fact]
+    public void Codex_exhausted_window_is_reported_with_its_reset_time()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(Notifications("codex_usage_limit.jsonl").Take(1))));
+        Assert.Equal("codex", status.Scope);
+        Assert.True(status.Reached);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1798320846), status.ResetsAt);
+    }
+
+    [Fact]
+    public void Codex_bucket_without_windows_reports_nothing() =>
+        Assert.Empty(MapLines(Notifications("codex_usage_limit.jsonl").Skip(1).Take(1)).OfType<UsageLimitStatus>());
+
+    [Fact]
+    public void Codex_window_below_100_percent_reports_not_reached()
+    {
+        var line = Notifications("codex_chat.jsonl").Single(l => l.Contains("account/rateLimits/updated"));
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines([line])));
+        Assert.Equal("codex", status.Scope);
+        Assert.False(status.Reached);
+        Assert.Null(status.ResetsAt);
+    }
+
+    [Fact]
+    public void Codex_usage_limit_error_is_classified_and_fails_the_turn()
+    {
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl"));
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        Assert.Equal("codex", Assert.Single(ev.OfType<UsageLimitStatus>()).Scope);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Theory]
+    [InlineData(2)] // error notification followed by the failed turn
+    [InlineData(3)] // failed turn without a preceding error notification
+    public void Codex_usage_limit_error_without_window_data_reports_status_from_text(int skip)
+    {
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Skip(skip));
+        var status = Assert.IsType<UsageLimitStatus>(ev[0]);
+        Assert.Equal("", status.Scope);
+        Assert.True(status.Reached);
+        Assert.NotNull(status.ResetsAt);
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.IsType<ProviderError>(ev[1]).Kind);
+        Assert.Single(ev.OfType<UsageLimitStatus>());
+    }
+
+    [Theory]
+    [InlineData("Rate limit reached, retrying", false)]
+    [InlineData("The model is overloaded", false)]
+    [InlineData("You've hit your usage limit. Try again at 9:05 AM.", true)]
+    public void Codex_only_the_usage_limit_text_classifies_as_limit(string msg, bool limit) =>
+        Assert.Equal(limit, CodexEventMapper.ClassifyError("", msg) == ProviderErrorKind.UsageLimit);
+
+    [Fact]
+    public void Codex_error_info_alone_classifies_as_usage_limit() =>
+        Assert.Equal(ProviderErrorKind.UsageLimit, CodexEventMapper.ClassifyError("\"usageLimitExceeded\"", "Turn failed."));
+
+    [Fact]
+    public void Codex_retrying_error_is_never_a_usage_limit()
+    {
+        var ev = MapLines([JsonSerializer.Serialize(new { method = "error", @params = new { error = new { message = LimitText }, willRetry = true } })]);
+        Assert.Equal(ProviderErrorKind.Other, Assert.IsType<ProviderError>(Assert.Single(ev)).Kind);
+    }
+
+    [Fact]
+    public void ParseRetryTime_gives_the_next_occurrence_of_the_local_time()
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("test", TimeSpan.FromHours(1), "test", "test");
+        DateTimeOffset At(int day, int hour, int minute) => new(2026, 12, day, hour, minute, 0, TimeSpan.FromHours(1));
+        Assert.Equal(At(26, 22, 34), CodexEventMapper.ParseRetryTime(LimitText, At(26, 22, 4), zone));
+        Assert.Equal(At(27, 22, 34), CodexEventMapper.ParseRetryTime(LimitText, At(26, 23, 0), zone));
+        Assert.Null(CodexEventMapper.ParseRetryTime("try again later", At(26, 22, 4), zone));
+        Assert.Null(CodexEventMapper.ParseRetryTime("try again at Dec 28th, 2026 10:34 PM.", At(26, 22, 4), zone));
+    }
 }
 
 public class JsonSchemaLiteTests
