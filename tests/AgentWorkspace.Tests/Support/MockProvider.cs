@@ -21,6 +21,8 @@ public sealed class MockProvider(string id) : IAgentProvider
     public Func<SessionOptions, Exception?>? StartFailure { get; set; }
     /// <summary>Awaited before the session emits its first event; lets a test hold a turn before any provider acknowledgement.</summary>
     public Func<CancellationToken, Task>? BeforeTurn { get; set; }
+    /// <summary>Awaited while a session is being disposed; stands for the time a real provider process needs to end.</summary>
+    public Func<Task>? BeforeDispose { get; set; }
     public ConcurrentQueue<MockSession> Sessions { get; } = new();
     public int TurnCount;
     public List<ModelInfo> Models { get; } = [new("mock-default", "Mock", null, ["low", "high", "max"], "low", true)];
@@ -105,7 +107,11 @@ public sealed class MockSession(MockProvider provider, SessionOptions options) :
         return Task.FromResult(true);
     }
 
-    public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+    public async ValueTask DisposeAsync()
+    {
+        if (provider.BeforeDispose is { } before) await before();
+        Disposed = true;
+    }
 
     // ---- real HTTP MCP client, as a coordinator CLI would use it ----
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };

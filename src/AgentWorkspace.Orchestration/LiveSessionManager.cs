@@ -136,7 +136,8 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
             case ProviderError pe:
                 if (pe.Kind == ProviderErrorKind.UsageLimit) limits.ReportLimitError(live.ProviderId);
                 await AppendAsync(sessionId, MessageRole.System, "error", pe.Message).ConfigureAwait(false);
-                notify.Notify(NotificationSeverity.Error, $"{live.AgentName}: {pe.Kind}", pe.Message, live.ProviderId);
+                // A task cut off by a usage limit goes on by itself: the tracker's warning and the scheduler's restart warning cover it.
+                if (taskId == null || pe.Kind != ProviderErrorKind.UsageLimit) notify.Notify(NotificationSeverity.Error, $"{live.AgentName}: {pe.Kind}", pe.Message, live.ProviderId);
                 break;
             case UsageReported u:
                 await sessions.RecordUsageAsync(sessionId, live.ProviderId, u).ConfigureAwait(false);
@@ -216,13 +217,20 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
     public async Task CloseAsync(string sessionId)
     {
         if (!_live.TryRemove(sessionId, out var live)) return;
-        foreach (var approvalId in live.Approvals.Values)
+        try
         {
-            _approvalIndex.TryRemove(approvalId, out _);
-            if (await approvals.ResolveAsync(approvalId, ApprovalState.Stale).ConfigureAwait(false)) await PublishApprovalAsync(approvalId).ConfigureAwait(false);
+            foreach (var approvalId in live.Approvals.Values)
+            {
+                _approvalIndex.TryRemove(approvalId, out _);
+                if (await approvals.ResolveAsync(approvalId, ApprovalState.Stale).ConfigureAwait(false)) await PublishApprovalAsync(approvalId).ConfigureAwait(false);
+            }
         }
-        try { await live.Session.DisposeAsync().ConfigureAwait(false); }
-        catch (Exception ex) { logger.LogWarning(ex, "Error while closing session {Session}", sessionId); }
+        finally
+        {
+            // Nobody else can end the session's process any more, so not even a failing store may skip this.
+            try { await live.Session.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex) { logger.LogWarning(ex, "Error while closing session {Session}", sessionId); }
+        }
     }
 
     public async ValueTask DisposeAsync()

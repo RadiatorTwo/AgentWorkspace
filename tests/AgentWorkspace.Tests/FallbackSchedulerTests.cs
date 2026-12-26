@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using AgentWorkspace.Core.Abstractions;
 using AgentWorkspace.Core.Domain;
@@ -7,6 +8,7 @@ using AgentWorkspace.Core.Tasks;
 using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Mcp;
 using AgentWorkspace.Orchestration;
+using AgentWorkspace.Persistence;
 using AgentWorkspace.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
 using static AgentWorkspace.Tests.SchedulerTests;
@@ -326,6 +328,9 @@ public class FallbackSchedulerTests
         Assert.True(Assert.Single(h.Worker.Sessions).Disposed);
         Assert.Contains(await h.Tasks.ListTransitionsAsync(t.Id), x => (x.From, x.To, x.Reason) == (TaskState.Running, TaskState.Queued, "restarted after usage limit on mockw"));
         lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Warning, "Task restarted after usage limit", "A: mockw → mockw2"), Assert.Single(h.Sink.Items, i => i.Title == "Task restarted after usage limit"));
+        // Warnings are enough: the task goes on. The session still shows what ended it.
+        lock (h.Sink.Items) Assert.DoesNotContain(h.Sink.Items, i => i.Severity == NotificationSeverity.Error);
+        Assert.Contains(await h.Sessions.ListMessagesAsync(attempts[0].LocalSessionId!), m => m.Kind == "error" && m.Text == "limit");
         // The coordinator is told the number of attempts that count.
         Assert.Equal(1, (await h.CallAsync(token, "get_task_status", new() { ["task_id"] = t.Id }))["attempts"]!.GetValue<int>());
         Assert.Equal(1, (await h.CallAsync(token, "get_task_result", new() { ["task_id"] = t.Id }))["attempt"]!.GetValue<int>());
@@ -347,6 +352,7 @@ public class FallbackSchedulerTests
         gate.Release("A");
         await h.WaitForStateAsync(id, TaskState.Completed);
         await TestHost.EventuallyAsync(() => Task.FromResult(Volatile.Read(ref finished)), n => n > 0, what: "TaskFinished");
+        await IdleAsync(h); // a duplicate would arrive later than the first one
         Assert.Equal(1, Volatile.Read(ref finished));
         Assert.Equal(id, Assert.Single(await h.Tasks.ListDeliveriesAsync(wf.Id)).TaskId);
     }
@@ -423,6 +429,30 @@ public class FallbackSchedulerTests
         Assert.NotEqual(sessions[0].LocalSessionId, sessions[1].LocalSessionId);
         Assert.Null(sessions[1].Options.ResumeProviderSessionId);
         Assert.Equal(1, t.LimitRestarts);
+    }
+
+    [Fact]
+    public async Task Limit_in_a_turn_without_a_task_still_raises_an_error()
+    {
+        await using var h = await TestHost.StartAsync();
+        h.Coordinator.Handler = (_, _, _) => LimitCut();
+        var session = await h.Engine.CreateSessionAsync(h.Project, h.CoordinatorAgent, SessionKind.Coordinator);
+        h.Engine.SendUserMessage(session.Id, "go");
+        await TestHost.EventuallyAsync(() => { lock (h.Sink.Items) return Task.FromResult(h.Sink.Items.Contains((NotificationSeverity.Error, "coord: UsageLimit", "limit"))); }, x => x, what: "error notification of the coordinator turn");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Giving_up_after_the_last_restart_raises_an_error(bool atSessionStart)
+    {
+        await using var h = await TestHost.StartAsync(o => { o.UsageLimitCooldown = TimeSpan.FromMilliseconds(50); o.MaxUsageLimitRestarts = 1; });
+        h.Worker.Handler = (_, _, _) => LimitCut();
+        if (atSessionStart) h.Worker.StartFailure = _ => new ProviderException(ProviderErrorKind.UsageLimit, "limit");
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var t = await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "A"), TaskState.Failed);
+        Assert.Equal("usage limit reached on mockw; gave up after 1 automatic restarts", t.StateReason);
+        lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Error, "dev: UsageLimit", t.StateReason), Assert.Single(h.Sink.Items, i => i.Severity == NotificationSeverity.Error));
     }
 
     [Fact]
@@ -575,6 +605,111 @@ public class FallbackSchedulerTests
     }
 
     [Fact]
+    public async Task User_interrupt_while_the_cut_session_closes_is_not_lost()
+    {
+        await using var h = await StartWithLimitedPrimaryAsync();
+        var delegated = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Worker.BeforeDispose = async () => await h.Scheduler.InterruptAsync(await delegated.Task);
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = await DelegateAsync(h, token, "dev", "A", "write");
+        delegated.SetResult(id);
+        var t = await h.WaitForStateAsync(id, TaskState.Interrupted);
+        Assert.Equal(("interrupted by the user", 0), (t.StateReason, t.LimitRestarts));
+        var attempt = Assert.Single(await h.Tasks.ListAttemptsAsync(id));
+        Assert.Equal((AttemptState.Interrupted, false), (attempt.State, attempt.LimitCut));
+        Assert.Equal("interrupted", (await h.Tasks.GetLatestResultAsync(id))!.Status);
+        await IdleAsync(h);
+        Assert.Equal(0, h.Worker2.TurnCount);
+        var ex = await Assert.ThrowsAsync<ToolException>(() => h.Scheduler.RetryAsync(id, null, userDecision: false));
+        Assert.Equal("recovery_decision_required", ex.Code);
+    }
+
+    [Fact]
+    public async Task Failure_while_closing_the_cut_session_does_not_stop_the_restart()
+    {
+        await using var h = await StartWithLimitedPrimaryAsync();
+        h.Worker.Handler = AskThenBreakTheApprovalStore;
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var t = await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "A", "write"), TaskState.Completed);
+        Assert.Equal("mockw2", await ProviderOfAsync(h, t));
+        Assert.True(Assert.Single(h.Worker.Sessions).Disposed); // otherwise its process would go on next to the restarted task
+
+        async IAsyncEnumerable<AgentEvent> AskThenBreakTheApprovalStore(MockSession s, string prompt, [EnumeratorCancellation] CancellationToken ct)
+        {
+            yield return new ApprovalRequested("req-1", PermissionCategory.Write, "Write", "write x", "{}");
+            // Closing the session marks the open approval stale, which fails from here on.
+            await h.Services.GetRequiredService<Database>().WriteAsync((c, tx) =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "ALTER TABLE approvals RENAME TO approvals_gone;";
+                cmd.ExecuteNonQuery();
+            });
+            await foreach (var e in LimitCut()) yield return e;
+        }
+    }
+
+    /// <summary>Passes every call on to the real store and runs a hook just before a transition.</summary>
+    public class TransitionHook : DispatchProxy
+    {
+        private ITaskStore _store = null!;
+        private Action<TaskState> _before = null!;
+
+        public static ITaskStore Wrap(ITaskStore store, Action<TaskState> before)
+        {
+            var proxy = Create<ITaskStore, TransitionHook>();
+            ((TransitionHook)proxy)._store = store;
+            ((TransitionHook)proxy)._before = before;
+            return proxy;
+        }
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method!.Name == nameof(ITaskStore.TransitionAsync)) _before((TaskState)args![1]!);
+            return method.Invoke(_store, args);
+        }
+    }
+
+    [Fact]
+    public async Task Cancel_that_overlaps_the_dispatch_stops_the_worker()
+    {
+        Action? beforeCancel = null;
+        await using var h = await TestHost.StartAsync(services: s => s.AddSingleton<ITaskStore>(sp =>
+            TransitionHook.Wrap(ActivatorUtilities.CreateInstance<TaskStore>(sp), to => { if (to == TaskState.Cancelled) Interlocked.Exchange(ref beforeCancel, null)?.Invoke(); })));
+        var gate = new Gate(); h.Worker.Handler = gate.Handler;
+        using var running = new ManualResetEventSlim();
+        var ct = TestContext.Current.CancellationToken;
+        var (_, wf, token) = await h.OpenCoordinatorAsync();
+        await h.Scheduler.SetPausedAsync(true);
+        var id = await DelegateAsync(h, token, "dev", "A");
+        // The cancel has seen the task queued and not running; now the scheduler starts it before the cancel is written.
+        beforeCancel = () =>
+        {
+            _ = Task.Run(async () => { await h.Scheduler.SetPausedAsync(false); await gate.Started("A"); running.Set(); }, ct);
+            running.Wait(TimeSpan.FromSeconds(15), ct);
+        };
+        await Task.Run(() => h.Scheduler.CancelAsync(id, "not needed"), ct);
+        Assert.True(running.IsSet);
+        var t = await h.WaitForStateAsync(id, TaskState.Cancelled);
+        Assert.Equal("not needed", t.StateReason);
+        await IdleAsync(h);
+        Assert.Contains("end:A", gate.Log);
+        Assert.Single(await h.Tasks.ListAttemptsAsync(id));
+        Assert.Single(await h.Tasks.ListDeliveriesAsync(wf.Id));
+    }
+
+    [Fact]
+    public async Task Task_that_lost_its_runner_can_still_be_cancelled()
+    {
+        await using var h = await TestHost.StartAsync();
+        var (_, wf, _) = await h.OpenCoordinatorAsync();
+        var now = DateTimeOffset.UtcNow;
+        // Left like this when the end of an attempt could not be saved: running, but unknown to the scheduler.
+        await h.Tasks.CreateTaskAsync(new TaskRecord { Id = "t1", WorkflowId = wf.Id, ProjectId = "proj", AgentId = "dev", Title = "x", Instructions = "y", WorkingDirectory = h.Root, Fingerprint = "f", State = TaskState.Running, CreatedAt = now, UpdatedAt = now });
+        Assert.Equal(TaskState.Cancelled, (await h.Scheduler.CancelAsync("t1", "not needed")).State);
+    }
+
+    [Fact]
     public async Task Cancel_during_the_requeue_is_not_lost()
     {
         await using var h = await StartWithLimitedPrimaryAsync();
@@ -595,6 +730,7 @@ public class FallbackSchedulerTests
         Assert.Equal(TaskState.Cancelled, (await h.Tasks.GetTaskAsync(id))!.State);
         Assert.Equal(0, h.Worker2.TurnCount);
         Assert.Single(await h.Tasks.ListDeliveriesAsync(wf.Id));
+        Assert.Contains("cut off by a usage limit", (await h.Tasks.GetLatestResultAsync(id))!.Limitations);
     }
 
     [Fact]

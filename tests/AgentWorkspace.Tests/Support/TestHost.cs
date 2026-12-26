@@ -39,7 +39,7 @@ public sealed class TestHost : IAsyncDisposable
     public LiveSessionManager Live => Services.GetRequiredService<LiveSessionManager>();
     public ISessionStore Sessions => Services.GetRequiredService<ISessionStore>();
 
-    private TestHost(string? dbPath, string? root, Action<OrchestrationOptions>? configure, MockProvider? coordinator, MockProvider? worker)
+    private TestHost(string? dbPath, string? root, Action<OrchestrationOptions>? configure, MockProvider? coordinator, MockProvider? worker, Action<IServiceCollection>? services)
     {
         Root = root ?? NewDir("proj");
         DbPath = dbPath ?? Path.Combine(NewDir("db"), "aw.db");
@@ -55,6 +55,7 @@ public sealed class TestHost : IAsyncDisposable
         s.AddSingleton<IAgentProvider>(Coordinator);
         s.AddSingleton<IAgentProvider>(Worker);
         s.AddSingleton<IAgentProvider>(Worker2);
+        services?.Invoke(s);
         Services = s.BuildServiceProvider();
     }
 
@@ -65,9 +66,9 @@ public sealed class TestHost : IAsyncDisposable
         return PathCanonicalizer.Canonicalize(d);
     }
 
-    public static async Task<TestHost> StartAsync(Action<OrchestrationOptions>? configure = null, string? dbPath = null, string? root = null, MockProvider? coordinator = null, MockProvider? worker = null, bool seed = true)
+    public static async Task<TestHost> StartAsync(Action<OrchestrationOptions>? configure = null, string? dbPath = null, string? root = null, MockProvider? coordinator = null, MockProvider? worker = null, bool seed = true, Action<IServiceCollection>? services = null)
     {
-        var h = new TestHost(dbPath, root, configure, coordinator, worker);
+        var h = new TestHost(dbPath, root, configure, coordinator, worker, services);
         await h.Services.GetRequiredService<AppRuntime>().StartAsync(seedDefaults: false);
         if (seed) await h.SeedAsync(); else await h.LoadAsync();
         return h;

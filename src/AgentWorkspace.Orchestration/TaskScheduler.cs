@@ -34,6 +34,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         public string? CancelReason { get; set; }
         public bool UserInterrupt { get; set; }
         public bool TimedOut { get; set; }
+        /// <summary>The user or the time limit has ended this run; it must not be restarted automatically.</summary>
+        public bool StopRequested => CancelReason != null || UserInterrupt || TimedOut;
         /// <summary>Set under a lock on this entry together with its removal: from then on nobody reads <see cref="CancelReason"/>.</summary>
         public bool Requeued { get; set; }
         public Task? Completion { get; set; }
@@ -334,17 +336,16 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 }
             if (limitCut)
             {
+                if (!entry.StopRequested && t.LimitRestarts < options.MaxUsageLimitRestarts
+                    && await TryRequeueAfterLimitCutAsync(entry, t, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false))
+                    return;
                 // A stop that was asked for wins over the limit.
                 if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
                 else if (entry.UserInterrupt) { finalState = TaskState.Interrupted; status = "interrupted"; reason = "interrupted by the user"; }
                 else if (!entry.TimedOut)
                 {
-                    if (t.LimitRestarts < options.MaxUsageLimitRestarts)
-                    {
-                        await RequeueAfterLimitCutAsync(entry, t, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false);
-                        return;
-                    }
                     reason = $"usage limit reached on {agent.ProviderId}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
+                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.UsageLimit}", reason, agent.ProviderId);
                 }
             }
             observed.UnionWith(await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false));
@@ -381,13 +382,18 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     /// Closes an attempt that a usage limit ended and puts its task back in the queue. The task is not finished: no result, no delivery, no
     /// <see cref="TaskFinished"/>. The caller signals the scheduler afterwards.
     /// </summary>
-    private async Task RequeueAfterLimitCutAsync(Running entry, TaskRecord t, TaskAttempt attempt)
+    /// <returns>False if a stop was requested meanwhile. The task is then unchanged and the caller finishes it, overwriting the attempt.</returns>
+    private async Task<bool> TryRequeueAfterLimitCutAsync(Running entry, TaskRecord t, TaskAttempt attempt)
     {
+        // Even if worker sessions are kept after a task: the cut-off conversation is never resumed. Ending the process can take seconds, so this
+        // comes before the decision below; a failure must not keep the task from being restarted.
+        try { await live.CloseAsync(attempt.LocalSessionId!).ConfigureAwait(false); }
+        catch (Exception ex) { logger.LogWarning(ex, "Error while closing the cut-off session of task {Task}", t.Id); }
         var now = clock.UtcNow;
         var resets = limits.BlockedUntil(entry.ProviderId) is { } until ? $" (resets {FallbackSelector.FormatUntil(until, now)})" : "";
         await store.UpdateAttemptAsync(attempt with { State = AttemptState.Failed, LimitCut = true, Error = $"usage limit reached on {entry.ProviderId}{resets}", FinishedAt = now }).ConfigureAwait(false);
-        // Even if worker sessions are kept after a task: the cut-off conversation is never resumed.
-        await live.CloseAsync(attempt.LocalSessionId!).ConfigureAwait(false);
+        // The last point at which a stop prevents the restart. A later cancel is still carried out below; a later interrupt finds the task queued, where it has no effect.
+        lock (entry) { if (entry.StopRequested) return false; }
         TaskRecord? queued = null;
         try
         {
@@ -402,10 +408,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             cancelReason = entry.CancelReason;
             if (cancelReason == null) { entry.Requeued = true; _running.TryRemove(t.Id, out _); }
         }
-        if (cancelReason == null) return;
+        if (cancelReason == null) return true;
         // Cancelled while it was being requeued. The entry is still there, so the scheduler has not touched the task.
         if (queued != null) await CancelDependentsAsync(await FinishWithoutRunAsync(queued, TaskState.Cancelled, "cancelled", cancelReason).ConfigureAwait(false)).ConfigureAwait(false);
         _running.TryRemove(t.Id, out _);
+        return true;
     }
 
     /// <summary>Files changed by attempts that a usage limit cut off; those attempts have no result of their own.</summary>
@@ -439,17 +446,25 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
 
     private async Task<TaskRecord> CancelCoreAsync(TaskRecord t, string reason)
     {
-        while (_running.TryGetValue(t.Id, out var r))
+        // The task can be dispatched or requeued at any time meanwhile. Whenever that shows, look again.
+        while (true)
         {
-            // Requeued: the entry was removed meanwhile. Look again; the task may be back in the queue or already running under a new entry.
-            lock (r) { if (r.Requeued) continue; r.CancelReason = reason; }
-            // Graceful: the session interrupts the provider turn; the pump terminates only the owned process if that fails.
-            try { r.Cts.Cancel(); } catch (ObjectDisposedException) { }
-            return t;
+            t = await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t;
+            if (_running.TryGetValue(t.Id, out var r))
+            {
+                lock (r) { if (r.Requeued) continue; r.CancelReason = reason; }
+                // Graceful: the session interrupts the provider turn; the pump terminates only the owned process if that fails.
+                try { r.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                return t;
+            }
+            if (t.IsTerminal) return t;
+            // Only from the state read above: a task dispatched since then has a worker that must be stopped. An active task without
+            // an entry has lost its runner (its end could not be saved) and is cancelled here as well.
+            var n = await FinishWithoutRunAsync(t, TaskState.Cancelled, "cancelled", reason, [t.State]).ConfigureAwait(false);
+            if (n.State != TaskState.Cancelled) continue;
+            await CancelDependentsAsync(n).ConfigureAwait(false);
+            return n;
         }
-        var cancelled = await FinishWithoutRunAsync(t, TaskState.Cancelled, "cancelled", reason).ConfigureAwait(false);
-        await CancelDependentsAsync(cancelled).ConfigureAwait(false);
-        return cancelled;
     }
 
     private async Task CancelDependentsAsync(TaskRecord t)
@@ -459,17 +474,18 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     }
 
     /// <summary>Moves a task that never started (or is not running) to a terminal state and records a result so the coordinator is informed.</summary>
-    private async Task<TaskRecord> FinishWithoutRunAsync(TaskRecord t, TaskState state, string status, string reason)
+    /// <returns>The task as it is now; in another state than <paramref name="state"/> if the transition was refused.</returns>
+    private async Task<TaskRecord> FinishWithoutRunAsync(TaskRecord t, TaskState state, string status, string reason, IReadOnlyCollection<TaskState>? expectedFrom = null)
     {
         TaskRecord n;
-        try { n = await store.TransitionAsync(t.Id, state, reason).ConfigureAwait(false); }
+        try { n = await store.TransitionAsync(t.Id, state, reason, expectedFrom: expectedFrom).ConfigureAwait(false); }
         catch (IllegalTransitionException) { return await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t; }
         var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = reason, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
         await store.SaveResultAsync(new TaskResult
         {
             TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, ObservedChangedFiles = (await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false)).Distinct(PathCanonicalizer.Comparer).Order(StringComparer.Ordinal).ToList(),
-            Limitations = t.LimitRestarts > 0 ? "This attempt did not run; an earlier one was cut off by a usage limit." : "The task did not run.", CreatedAt = clock.UtcNow,
+            Limitations = n.LimitRestarts > 0 ? "This attempt did not run; an earlier one was cut off by a usage limit." : "The task did not run.", CreatedAt = clock.UtcNow,
         }, t.WorkflowId).ConfigureAwait(false);
         n = n with { AttemptCount = attempt.Number };
         events.RaiseTaskChanged(n);
@@ -481,11 +497,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     /// <summary>User-requested interrupt of a running task: the task becomes Interrupted and needs an explicit decision.</summary>
     public Task InterruptAsync(string taskId)
     {
-        if (_running.TryGetValue(taskId, out var r)) { r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
+        if (_running.TryGetValue(taskId, out var r)) { lock (r) r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
         return Task.CompletedTask;
     }
 
-    /// <summary>Explicit retry. Never automatic; the one exception is the restart after a usage limit, which does not come through here (<see cref="RequeueAfterLimitCutAsync"/>). <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
+    /// <summary>Explicit retry. Never automatic; the one exception is the restart after a usage limit, which does not come through here (<see cref="TryRequeueAfterLimitCutAsync"/>). <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
     public async Task<TaskRecord> RetryAsync(string taskId, string? additionalInstructions, bool userDecision)
     {
         var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
