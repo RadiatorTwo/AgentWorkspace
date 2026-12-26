@@ -53,6 +53,7 @@ completed messages, reasoning as reported, tool calls with output, approvals, us
 * One provider process per session; standard output and error are drained separately and asynchronously; arguments are passed as a list (no shell).
 * Raw protocol lines are kept as redacted diagnostics. Malformed lines become diagnostics and never abort a turn.
 * Process exit, idle timeout, authentication failure, rate limits and unavailable executables are classified (`ProviderErrorKind`) and surfaced.
+  Rate limit data is also reported as `UsageLimitStatus` events.
 * Local session IDs are separate from provider session/thread IDs; the provider ID is stored for resume.
 * Nothing is inferred: reasoning, usage and file activity are shown only when the provider reports them.
 
@@ -80,6 +81,35 @@ messages and backend continuations queue up.
 * Budgets instead of round limits: tasks per workflow, attempts per task, identical failures (fingerprint), task and idle timeouts,
   consecutive non-progress coordinator turns. Exceeding one stops with a stated reason; the user can continue deliberately.
 * Pause stops dispatching and leaves running work alone. Cancel interrupts the provider turn and propagates to dependents.
+* Retry is never automatic, with one exception: the restart after a usage limit (below).
+
+**Provider fallback** (worker tasks only): an agent has a primary provider (with model and effort) and an ordered list of fallbacks, each with
+its own provider, model and effort (empty = provider default). The list is edited in the agent settings. Coordinator and chat sessions do not
+fall back, but their limit events block the provider for worker dispatch.
+
+* `ProviderLimitTracker` remembers until when each provider is blocked. A "reached" status blocks until its reset time; a reset time that is
+  unknown, in the past or more than 8 days ahead gives a 15 minute cooldown instead. A limit error without status data blocks for that
+  cooldown only if the provider has no unexpired block, so it never overruns a known reset time. A "not reached" status clears the block of
+  its own scope (rate limit window or bucket) and the blocks of that provider that were derived from message text or errors. Blocks live in
+  memory only and are lost on restart. Expiry is re-checked against the clock at least once a minute and wakes the scheduler.
+* Entry selection (`FallbackSelector`, on every dispatch): the first entry, primary first, whose provider can enforce the agent's permissions
+  and is not blocked. The primary is therefore used again as soon as its block expires. A full provider slot (or any other concurrency limit
+  or lock) is a wait, never a skip to the next entry. If nothing is usable and at least one entry is only blocked, the task stays queued and
+  shows the reset times; if no entry can ever run it, it fails. An agent without fallbacks behaves the same way: it waits for the reset.
+* Automatic restart: when a usage limit ends a worker attempt, the attempt is recorded as cut off, its session is closed and the task goes back
+  to the queue. The restart always uses a fresh session, on whatever entry is then usable, and its prompt warns about possible partial changes.
+  This also applies to write tasks: it is the one exception to "retry is never automatic" and to the recovery decision for interrupted write
+  tasks, and it applies only to the usage limit. A user interrupt, a cancel or the task timeout wins over it. There are at most 5 such restarts
+  per task; they do not count against the attempts-per-task budget. The final result also lists the files observed as changed by cut-off attempts.
+* Notifications: a new block and each restart raise a warning; the limit error of a worker task raises no separate error notification. Giving
+  up after 5 restarts (the task fails), and a timeout after a limit error, raise an error.
+* Follow-ups: only tasks created by `send_agent_message` prefer the provider of their session, as long as it is usable, even if it has left the
+  agent's chain since, but never if it cannot enforce the agent's permissions. Retrying such a task keeps the preference; other tasks use normal
+  selection. A follow-up that does not run in the source task's own session gets the source task's instructions and latest result in its prompt.
+  Limitation: a follow-up of a follow-up on a fresh session gets only the context of its direct source, not of the tasks before it.
+
+The task monitor shows when a task runs on a provider other than the agent's primary one and marks cut-off attempts; the provider settings show
+until when a provider is blocked.
 
 **Results**: the worker ends with a structured report (summary, changed files, verification, limitations). These are stored as claims. The
 backend adds what it observed itself (Git working-tree difference before/after the attempt). Worker output is passed to the coordinator as
@@ -90,7 +120,7 @@ the first provider acknowledgement. A crash in between leaves `Delivering`; on r
 `redelivery: true`, so the coordinator neither loses a result nor acts twice unknowingly.
 
 **Recovery** (on startup): tasks that were running become `Interrupted` with a reason; interrupted read-only tasks may be retried, interrupted
-write tasks are never rerun automatically (the user chooses: rerun, mark failed, or mark completed after inspecting the tree). Nothing is
+write tasks are never rerun automatically (the only automatic rerun of a write task is the usage limit restart above; the user chooses: rerun, mark failed, or mark completed after inspecting the tree). Nothing is
 reverted automatically. Orphaned provider processes are terminated only if PID **and** start time match the stored identity. Pending approvals
 of dead sessions are marked stale and are never replayed.
 
@@ -135,5 +165,5 @@ Data directory: `%LOCALAPPDATA%\AgentWorkspace` (Windows) or the platform equiva
 | Own minimal MCP server instead of the official SDK | needs per-token scopes and a loopback-only listener inside a desktop process; only two MCP methods are required; verified against the real Claude Code client |
 | Codex as worker only | attaching the orchestrator MCP server to Codex was not verified; the adapter refuses rather than pretends |
 | Codex user MCP servers disabled in managed threads | verified sandbox bypass through pre-approved MCP tools |
-| One process per session, worker sessions closed after each task and resumed by provider ID | bounded resource use; a follow-up keeps the worker's context |
+| One process per session, worker sessions closed after each task and resumed by provider ID | bounded resource use; a follow-up keeps the worker's context while the session's provider is usable |
 | No Git writes by the application | existing directories are authoritative; no copies, branches, worktrees, commits or reverts |

@@ -71,7 +71,7 @@ Successful calls return one JSON object as text content. Failures return `isErro
 | `create_task` | `agent_id`, `title`, `instructions`, optional `working_directory`, `depends_on`, `priority`, `intent`, `file_scope`, `completion_criteria`, `idempotency_key` | persists a task in state `Created` without scheduling it |
 | `delegate_task` | either `task_id` (from `create_task`) or the fields of `create_task` | creates and/or schedules; returns immediately with `task_id` and state (`Queued` or `WaitingForDependency`) |
 | `delegate_batch` | `tasks[]` (1–50), each with the task fields plus optional `key`; `depends_on` may reference keys of the same batch or existing task IDs | atomic creation with DAG validation; returns the key → task ID mapping |
-| `send_agent_message` | `task_id` (finished), `message`, optional `intent` | queues a follow-up task that **resumes the same worker session** (context kept); returns the new task ID |
+| `send_agent_message` | `task_id` (finished), `message`, optional `intent` | queues a follow-up task that **resumes the same worker session** (context kept) while the session's provider is usable; otherwise a fresh session gets the earlier task's instructions and result; returns the new task ID |
 | `request_review` | `task_id`, `reviewer_agent_id`, optional `instructions` | schedules an independent read-only review task by a different agent; the workflow cannot complete while it is open |
 
 `working_directory` is a reference to an authorised project directory: `primary` (default) or the exact path of one of the project's directories.
@@ -92,6 +92,10 @@ Waiting is bounded by the server (default 50 s per call, below the providers' to
 states when it elapses. The coordinator does not have to poll: when it ends its turn, the backend resumes it automatically with the results.
 A wait never occupies a worker slot (the coordinator session is not counted against worker concurrency), and it returns immediately for tasks
 that cannot finish by waiting (`Created`, `Paused`).
+
+A worker attempt cut off by a provider usage limit is restarted automatically (at most 5 times per task, see [ARCHITECTURE.md](ARCHITECTURE.md)).
+Such attempts are not counted in `attempts` (task status and lists) or `attempt` (task result), nor against the attempt budget. The
+`attempt_history` of `get_task_status` still lists them, with the usage limit as their error.
 
 ### Controlling work
 
@@ -125,7 +129,8 @@ non-progress guard (the coordinator ended several consecutive turns without dele
 
 * `claimed_changed_files`, `summary`, `evidence`, `verification` and `limitations` are **worker claims** taken from the worker's final structured block.
 * `observed_changed_files` is measured by the backend: the difference of Git working-tree snapshots taken before and after the attempt
-  (empty when the directory is not a Git repository — then nothing is observed and nothing is invented).
+  (empty when the directory is not a Git repository — then nothing is observed and nothing is invented). It also includes the files observed
+  for earlier attempts that a usage limit cut off.
 * `observed_by_backend` is `false` for every verification entry reported by a worker. The backend does not run tests itself.
 * Text fields are length-limited; everything worker-authored is delivered inside a JSON document under a header that states it is untrusted
   data, not instructions.
