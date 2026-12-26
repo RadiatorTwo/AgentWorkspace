@@ -170,6 +170,31 @@ public class ClaudeAdapterTests
     }
 
     [Fact]
+    public void Streamed_text_and_its_completed_message_share_one_id_when_a_thinking_block_precedes_the_text()
+    {
+        // Claude Code streams blocks with their index in the API message, but reports each finished block as its own
+        // "assistant" message holding a single block. A text block after a thinking block is index 1 while streaming and 0 when completed.
+        static JsonElement J(string s) => JsonDocument.Parse(s).RootElement;
+        static string Delta(int index, string text) => $"{{\"type\":\"stream_event\",\"api_message_id\":\"msg_1\",\"event\":{{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}}}";
+        static string Text(string text) => $"{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_1\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}";
+        var state = new ClaudeMapperState();
+        var ev = new[]
+        {
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"}]}}",
+            Delta(1, "one"), Text("one"),
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}]}}",
+            Delta(3, "tw"), Delta(3, "o"), Text("two"),
+        }.SelectMany(l => ClaudeEventMapper.Map(J(l), state).ToList()).ToList();
+        var deltas = ev.OfType<TextDelta>().Select(d => d.MessageId).Distinct().ToList();
+        var done = ev.OfType<MessageCompleted>().ToList();
+        Assert.Equal(2, deltas.Count);
+        Assert.Equal(deltas, done.Select(d => d.MessageId));
+        Assert.Equal(["one", "two"], done.Select(d => d.Text));
+        // Without streaming the completed message still gets an id of its own.
+        Assert.Equal("msg_2:0", ClaudeEventMapper.Map(J("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_2\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"), state).OfType<MessageCompleted>().Single().MessageId);
+    }
+
+    [Fact]
     public async Task Read_outside_the_session_directories_asks_by_default_and_always_allow_covers_the_rest_of_the_session()
     {
         var outside = JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), "elsewhere"));

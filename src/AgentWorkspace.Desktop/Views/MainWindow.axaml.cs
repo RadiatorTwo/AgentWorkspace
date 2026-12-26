@@ -24,6 +24,8 @@ public sealed partial class MainWindow : Window
         Closing += OnClosing;
         EnableCopy(OutputList);
         EnableCopy(ActivityList);
+        FollowEnd(OutputList);
+        FollowEnd(ActivityList);
     }
 
     /// <summary>Log lists are not text boxes: rows are selected (Ctrl/Shift for several, Ctrl+A for all) and copied as plain text.</summary>
@@ -65,9 +67,9 @@ public sealed partial class MainWindow : Window
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
-        if (_vm != null) { _vm.PropertyChanged -= OnVmChanged; _vm.SettingsRequested -= ShowSettings; _vm.Output.Appended -= OnOutputAppended; }
+        if (_vm != null) { _vm.PropertyChanged -= OnVmChanged; _vm.SettingsRequested -= ShowSettings; }
         _vm = DataContext as MainViewModel;
-        if (_vm != null) { _vm.PropertyChanged += OnVmChanged; _vm.SettingsRequested += ShowSettings; _vm.Output.Appended += OnOutputAppended; ApplyPanels(); }
+        if (_vm != null) { _vm.PropertyChanged += OnVmChanged; _vm.SettingsRequested += ShowSettings; ApplyPanels(); }
     }
 
     private void OnVmChanged(object? sender, PropertyChangedEventArgs e)
@@ -109,12 +111,24 @@ public sealed partial class MainWindow : Window
         return current with { LeftWidth = _left, RightWidth = _right, BottomHeight = _bottom, WindowWidth = normal ? Width : current.WindowWidth, WindowHeight = normal ? Height : current.WindowHeight, WindowMaximized = WindowState == WindowState.Maximized };
     }
 
-    private void OnOutputAppended()
+    /// <summary>
+    /// Keeps a log list at its end while new lines arrive, but only while the user is at the end.
+    /// Scrolling up stops following; scrolling back to the end resumes it.
+    /// </summary>
+    private static void FollowEnd(ListBox list)
     {
-        // Follow the log only while its last line is selected or nothing is selected (the user is not inspecting older lines).
-        if (_vm == null || !BottomPane.IsVisible || _vm.BottomTabIndex != 0) return;
-        var count = _vm.Output.Lines.Count;
-        if (count > 0 && OutputList.SelectedIndex < 0) OutputList.ScrollIntoView(count - 1);
+        var follow = true;
+        list.AddHandler(ScrollViewer.ScrollChangedEvent, (_, e) =>
+        {
+            if (e.Source is not ScrollViewer sv) return;
+            var max = sv.Extent.Height - sv.Viewport.Height;
+            // New lines never move the offset up, so an upward move away from the end is the user reading older lines.
+            // Content that fits has no position to lose.
+            if (max <= 0 || sv.Offset.Y >= max - 4) follow = true;
+            else if (e.OffsetDelta.Y < 0) follow = false;
+            if (follow && max > sv.Offset.Y && (e.ExtentDelta.Y != 0 || e.ViewportDelta.Y != 0))
+                Dispatcher.UIThread.Post(sv.ScrollToEnd, DispatcherPriority.Background);
+        });
     }
 
     private void ShowSettings()

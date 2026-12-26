@@ -8,6 +8,12 @@ public sealed class ClaudeMapperState
 {
     public Dictionary<string, (string Name, string Path)> ToolUses { get; } = new();
     public string LastAssistantText { get; set; } = "";
+    /// <summary>
+    /// Ids of streamed text blocks that have not been reported as completed yet, per API message, in stream order.
+    /// A block's stream index is its position in the API message, but the finished block arrives as an "assistant"
+    /// message of its own, so the index there does not identify it.
+    /// </summary>
+    public Dictionary<string, List<string>> OpenTextStreams { get; } = new();
     public bool InterruptRequested { get; set; }
     public string? SessionId { get; set; }
 }
@@ -32,7 +38,14 @@ public static class ClaudeEventMapper
                 if (m.TryGetProperty("event", out var ev) && Str(ev, "type") == "content_block_delta" && ev.TryGetProperty("delta", out var delta) && Str(delta, "type") == "text_delta")
                 {
                     var text = Str(delta, "text");
-                    if (text.Length > 0) yield return new TextDelta(Str(m, "api_message_id") + ":" + (ev.TryGetProperty("index", out var ix) ? ix.ToString() : "0"), text);
+                    if (text.Length > 0)
+                    {
+                        var apiId = Str(m, "api_message_id");
+                        var streamId = apiId + ":" + (ev.TryGetProperty("index", out var ix) ? ix.ToString() : "0");
+                        if (!s.OpenTextStreams.TryGetValue(apiId, out var open)) s.OpenTextStreams[apiId] = open = [];
+                        if (!open.Contains(streamId)) open.Add(streamId);
+                        yield return new TextDelta(streamId, text);
+                    }
                 }
                 break;
 
@@ -47,7 +60,10 @@ public static class ClaudeEventMapper
                             case "text":
                                 var t = Str(block, "text");
                                 s.LastAssistantText = t;
-                                yield return new MessageCompleted(msgId + ":" + i, t);
+                                // Completes the oldest streamed text block of this message; without streaming it gets an id of its own.
+                                var completedId = msgId + ":" + i;
+                                if (s.OpenTextStreams.TryGetValue(msgId, out var streamed) && streamed.Count > 0) { completedId = streamed[0]; streamed.RemoveAt(0); }
+                                yield return new MessageCompleted(completedId, t);
                                 break;
                             case "thinking":
                                 // Only surfaced when the provider actually returned summary text.
@@ -104,6 +120,7 @@ public static class ClaudeEventMapper
                     }
                     s.InterruptRequested = false;
                     s.LastAssistantText = "";
+                    s.OpenTextStreams.Clear();
                     break;
                 }
         }

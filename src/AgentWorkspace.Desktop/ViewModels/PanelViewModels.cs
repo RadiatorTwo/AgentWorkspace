@@ -207,8 +207,9 @@ public sealed class ActivityViewModel
 
     public void Add(DateTimeOffset at, string source, string text, bool isError = false)
     {
-        Items.Insert(0, new ActivityItem(at, source, text.Length > 300 ? text[..300] + "…" : text, isError));
-        while (Items.Count > MaxItems) Items.RemoveAt(Items.Count - 1);
+        // Oldest first, like the output log: the view follows the end while the user is there.
+        Items.Add(new ActivityItem(at, source, text.Length > 300 ? text[..300] + "…" : text, isError));
+        while (Items.Count > MaxItems) Items.RemoveAt(0);
     }
 
     public void Clear() => Items.Clear();
