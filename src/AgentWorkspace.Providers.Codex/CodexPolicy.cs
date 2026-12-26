@@ -35,7 +35,11 @@ public static partial class CodexPolicy
         new(PermissionCategory.Delegation, p.Delegation, PermissionLevel.Deny, EnforcementKind.Enforced, "Codex sessions receive no orchestrator tools. User-configured MCP servers are disabled for the session because their tools run outside the sandbox."),
     ]);
 
-    public sealed record Decision(PermissionCategory Category, PermissionLevel Level, string Reason);
+    public sealed record Decision(PermissionCategory Category, PermissionLevel Level, string Reason)
+    {
+        /// <summary>Identifies the kind of request an "always allow" answer covers within one session.</summary>
+        public string GrantKey => $"{Category}|{Reason}";
+    }
 
     public static Decision ClassifyCommand(PermissionPolicy p, string command)
     {

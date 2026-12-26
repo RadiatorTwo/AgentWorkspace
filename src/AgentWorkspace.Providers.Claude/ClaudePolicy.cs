@@ -49,7 +49,11 @@ public static partial class ClaudePolicy
         ]);
     }
 
-    public sealed record Classification(PermissionCategory Category, PermissionLevel Level, string Summary, string Reason);
+    public sealed record Classification(PermissionCategory Category, PermissionLevel Level, string Summary, string Reason, string? Scope = null)
+    {
+        /// <summary>Identifies the kind of request an "always allow" answer covers within one session.</summary>
+        public string GrantKey => $"{Category}|{Reason}|{Scope}";
+    }
 
     /// <summary>Decides how a prompted tool call is handled. The most restrictive applicable level wins.</summary>
     public static Classification Classify(PermissionPolicy p, string toolName, JsonElement input, IReadOnlyList<string> allowedRoots)
@@ -59,7 +63,7 @@ public static partial class ClaudePolicy
         if (toolName.StartsWith("mcp__" + OrchestratorServer + "__", StringComparison.Ordinal))
             return new(PermissionCategory.Delegation, p.Delegation, toolName, "orchestrator tool");
         if (toolName.StartsWith("mcp__", StringComparison.Ordinal))
-            return new(PermissionCategory.Commands, PermissionPolicy.Min(p.Commands, PermissionLevel.Ask), toolName, "external MCP tool");
+            return new(PermissionCategory.Commands, PermissionPolicy.Min(p.Commands, PermissionLevel.Ask), toolName, "external MCP tool", toolName);
 
         var path = Str("file_path"); if (path.Length == 0) path = Str("path"); if (path.Length == 0) path = Str("notebook_path");
         var outside = path.Length > 0 && Path.IsPathRooted(path) && !SafeWithin(allowedRoots, path);
@@ -85,7 +89,7 @@ public static partial class ClaudePolicy
         if (NetworkTools.Contains(toolName))
             return new(PermissionCategory.Network, p.Network, $"{toolName} {Str("url")}{Str("query")}", "network access");
         // Unknown tool: never auto-allow.
-        return new(PermissionCategory.Commands, PermissionPolicy.Min(p.Commands, PermissionLevel.Ask), toolName, "unclassified tool");
+        return new(PermissionCategory.Commands, PermissionPolicy.Min(p.Commands, PermissionLevel.Ask), toolName, "unclassified tool", toolName);
     }
 
     private static bool SafeWithin(IReadOnlyList<string> roots, string path)

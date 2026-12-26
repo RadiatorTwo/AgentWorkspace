@@ -24,17 +24,17 @@ public static class JsonSchemaLite
         {
             case JsonValueKind.String:
                 var len = v.GetString()!.Length;
-                if (schema["minLength"] is { } mn && len < mn.GetValue<int>()) errors.Add($"{path}: must be at least {mn} characters");
-                if (schema["maxLength"] is { } mx && len > mx.GetValue<int>()) errors.Add($"{path}: must be at most {mx} characters");
+                if (schema["minLength"] is { } mn && len < Num(mn)) errors.Add($"{path}: must be at least {mn} characters");
+                if (schema["maxLength"] is { } mx && len > Num(mx)) errors.Add($"{path}: must be at most {mx} characters");
                 break;
             case JsonValueKind.Number:
                 var d = v.GetDouble();
-                if (schema["minimum"] is { } lo && d < lo.GetValue<double>()) errors.Add($"{path}: must be >= {lo}");
-                if (schema["maximum"] is { } hi && d > hi.GetValue<double>()) errors.Add($"{path}: must be <= {hi}");
+                if (schema["minimum"] is { } lo && d < Num(lo)) errors.Add($"{path}: must be >= {lo}");
+                if (schema["maximum"] is { } hi && d > Num(hi)) errors.Add($"{path}: must be <= {hi}");
                 break;
             case JsonValueKind.Array:
-                if (schema["maxItems"] is { } mi && v.GetArrayLength() > mi.GetValue<int>()) errors.Add($"{path}: at most {mi} items");
-                if (schema["minItems"] is { } ni && v.GetArrayLength() < ni.GetValue<int>()) errors.Add($"{path}: at least {ni} items");
+                if (schema["maxItems"] is { } mi && v.GetArrayLength() > Num(mi)) errors.Add($"{path}: at most {mi} items");
+                if (schema["minItems"] is { } ni && v.GetArrayLength() < Num(ni)) errors.Add($"{path}: at least {ni} items");
                 if (schema["items"] is JsonObject items) { var i = 0; foreach (var e in v.EnumerateArray()) Check(items, e, $"{path}[{i++}]", errors); }
                 break;
             case JsonValueKind.Object:
@@ -49,6 +49,9 @@ public static class JsonSchemaLite
                 break;
         }
     }
+
+    /// <summary>Reads a numeric schema keyword regardless of the CLR type behind the node (int literal, long, double or parsed JSON).</summary>
+    private static double Num(JsonNode n) => double.Parse(n.ToJsonString(), System.Globalization.CultureInfo.InvariantCulture);
 
     private static bool TypeMatches(string type, JsonElement v) => type switch
     {

@@ -333,6 +333,7 @@
                             </StackPanel>
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
                               <Button Classes="accent" Content="Allow" Command="{Binding AllowCommand}" />
+                              <Button Content="Always allow" Command="{Binding AllowAlwaysCommand}" ToolTip.Tip="Allow this request and every later request of the same kind from this agent until its session ends. Categories set to Deny stay denied." />
                               <Button Content="Deny" Command="{Binding DenyCommand}" />
                             </StackPanel>
                             <Expander Grid.Row="1" Grid.ColumnSpan="2" Header="Request details" HorizontalAlignment="Stretch" Margin="0,4,0,0">
@@ -374,7 +375,7 @@
                 <Button Classes="subtle" Content="Clear" Command="{Binding ClearActivityCommand}" />
                 <TextBlock Classes="dim small" VerticalAlignment="Center" Text="As reported by providers; nothing is inferred." />
               </StackPanel>
-              <ListBox Grid.Row="1" ItemsSource="{Binding Activity.Items}">
+              <ListBox Grid.Row="1" Name="ActivityList" ItemsSource="{Binding Activity.Items}">
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:ActivityItem">
                     <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto">

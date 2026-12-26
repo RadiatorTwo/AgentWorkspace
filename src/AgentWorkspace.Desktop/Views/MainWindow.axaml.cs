@@ -2,6 +2,8 @@ using System.ComponentModel;
 using AgentWorkspace.Desktop.Services;
 using AgentWorkspace.Desktop.ViewModels;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Threading;
 
 namespace AgentWorkspace.Desktop.Views;
@@ -20,7 +22,45 @@ public sealed partial class MainWindow : Window
         _timer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => _vm?.Notifications.ExpireToasts());
         _timer.Start();
         Closing += OnClosing;
+        EnableCopy(OutputList);
+        EnableCopy(ActivityList);
     }
+
+    /// <summary>Log lists are not text boxes: rows are selected (Ctrl/Shift for several, Ctrl+A for all) and copied as plain text.</summary>
+    private void EnableCopy(ListBox list)
+    {
+        list.SelectionMode = SelectionMode.Multiple;
+        var copy = new MenuItem { Header = "Copy", InputGesture = new KeyGesture(Key.C, KeyModifiers.Control) };
+        copy.Click += (_, _) => _ = CopyAsync(list, all: false);
+        var copyAll = new MenuItem { Header = "Copy all" };
+        copyAll.Click += (_, _) => _ = CopyAsync(list, all: true);
+        var selectAll = new MenuItem { Header = "Select all", InputGesture = new KeyGesture(Key.A, KeyModifiers.Control) };
+        selectAll.Click += (_, _) => list.SelectAll();
+        list.ContextMenu = new ContextMenu { Items = { copy, copyAll, selectAll } };
+        list.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.C || e.KeyModifiers != KeyModifiers.Control) return;
+            e.Handled = true;
+            _ = CopyAsync(list, all: false);
+        };
+    }
+
+    private async Task CopyAsync(ListBox list, bool all)
+    {
+        // Selection order is click order; copy in the order shown.
+        var selected = all ? null : list.SelectedItems?.Cast<object>().ToHashSet();
+        var text = string.Join(Environment.NewLine, list.Items.Cast<object>().Where(i => selected == null || selected.Contains(i)).Select(LineText));
+        if (text.Length == 0 || Clipboard is not { } clipboard) return;
+        try { await clipboard.SetTextAsync(text); }
+        catch (Exception) { /* clipboard can be locked by another process; nothing to recover */ }
+    }
+
+    private static string LineText(object item) => item switch
+    {
+        OutputLine o => $"{o.Time} {o.Source} {o.Text}",
+        ActivityItem a => $"{a.TimeText} {a.Source}: {a.Text}",
+        _ => item.ToString() ?? "",
+    };
 
     protected override void OnDataContextChanged(EventArgs e)
     {

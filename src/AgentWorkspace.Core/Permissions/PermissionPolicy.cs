@@ -10,7 +10,8 @@ public sealed record PermissionPolicy
     public PermissionLevel Write { get; init; } = PermissionLevel.Deny;
     public PermissionLevel Commands { get; init; } = PermissionLevel.Deny;
     public PermissionLevel Network { get; init; } = PermissionLevel.Deny;
-    public PermissionLevel ExternalDirectories { get; init; } = PermissionLevel.Deny;
+    /// <summary>Paths outside the session directories. Asks by default so the user can decide per request.</summary>
+    public PermissionLevel ExternalDirectories { get; init; } = PermissionLevel.Ask;
     public PermissionLevel GitCommit { get; init; } = PermissionLevel.Deny;
     public PermissionLevel GitPush { get; init; } = PermissionLevel.Deny;
     public PermissionLevel Delegation { get; init; } = PermissionLevel.Deny;
@@ -73,7 +74,8 @@ public sealed record EffectivePolicy(IReadOnlyList<EffectivePermission> Items)
     public IEnumerable<EffectivePermission> Unenforceable => Items.Where(i => i.Enforcement == EnforcementKind.Unenforceable && i.Requested != PermissionLevel.Allow);
 }
 
-public enum ApprovalDecision { Allow, Deny, Cancelled }
+/// <summary>AllowAlways allows the request and every later request of the same kind for the lifetime of that live session.</summary>
+public enum ApprovalDecision { Allow, Deny, Cancelled, AllowAlways }
 
 public enum ApprovalState { Pending, Allowed, Denied, Cancelled, Stale }
 

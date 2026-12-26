@@ -170,6 +170,28 @@ public class ClaudeAdapterTests
     }
 
     [Fact]
+    public async Task Read_outside_the_session_directories_asks_by_default_and_always_allow_covers_the_rest_of_the_session()
+    {
+        var outside = JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), "elsewhere"));
+        var (s, t) = Session(Opts(), (_, tr) => { tr.Out(CanUse("r1", "Glob", $"{{\"pattern\":\"*\",\"path\":{outside}}}")); tr.Out(CanUse("r2", "Grep", $"{{\"pattern\":\"x\",\"path\":{outside}}}")); });
+        await using var _s = s;
+        var ev = await RunAsync(s, on: async e =>
+        {
+            if (e is not ApprovalRequested { ProviderRequestId: "r2" }) return;   // both requests are waiting now
+            lock (t.Written) Assert.DoesNotContain(t.Written, w => w.Contains("control_response") && (w.Contains("\"r1\"") || w.Contains("\"r2\"")));
+            Assert.True(await s.RespondToApprovalAsync("r1", ApprovalDecision.AllowAlways));
+            Assert.False(await s.RespondToApprovalAsync("r2", ApprovalDecision.Deny));   // already covered by the answer to r1
+            t.Out(CanUse("r3", "Read", $"{{\"file_path\":{outside}}}"));
+            t.Out(CanUse("r4", "Bash", "{\"command\":\"dir\"}"));                       // a different kind, denied by policy: the grant does not widen
+            t.Out(Done);
+        });
+        Assert.Equal(2, ev.OfType<ApprovalRequested>().Count());
+        Assert.All(ev.OfType<ApprovalRequested>(), a => Assert.Equal(PermissionCategory.ExternalDirectories, a.Category));
+        foreach (var id in new[] { "r1", "r2", "r3" }) Assert.Equal("allow", Response(t, id).GetProperty("behavior").GetString());
+        Assert.Equal("deny", Response(t, "r4").GetProperty("behavior").GetString());
+    }
+
+    [Fact]
     public void Policy_classification_takes_the_most_restrictive_level()
     {
         var roots = new[] { Dir };
@@ -178,7 +200,8 @@ public class ClaudeAdapterTests
         Assert.Equal(PermissionLevel.Allow, ClaudePolicy.Classify(p, "Write", J($"{{\"file_path\":{JsonSerializer.Serialize(Path.Combine(Dir, "x"))}}}"), roots).Level);
         var outside = ClaudePolicy.Classify(p, "Write", J($"{{\"file_path\":{JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), "elsewhere", "x"))}}}"), roots);
         Assert.Equal(PermissionCategory.ExternalDirectories, outside.Category);
-        Assert.Equal(PermissionLevel.Deny, outside.Level);
+        Assert.Equal(PermissionLevel.Ask, outside.Level);   // outside paths ask by default
+        Assert.Equal(PermissionLevel.Deny, ClaudePolicy.Classify(p with { ExternalDirectories = PermissionLevel.Deny }, "Write", J($"{{\"file_path\":{JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), "elsewhere", "x"))}}}"), roots).Level);
         Assert.Equal(PermissionLevel.Allow, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"cargo test\"}"), roots).Level);
         Assert.Equal(PermissionLevel.Deny, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"git commit -am x\"}"), roots).Level);
         Assert.Equal(PermissionCategory.GitPush, ClaudePolicy.Classify(p, "Bash", J("{\"command\":\"cd x && git push origin main\"}"), roots).Category);
@@ -358,5 +381,28 @@ public class CodexAdapterTests
         var o = Opts(PermissionPolicy.Coordinator) with { OrchestratorMcp = new McpServerRef("orchestrator", "http://127.0.0.1:1/mcp", "tokentokentoken") };
         var ex = Assert.ThrowsAsync<ProviderException>(() => provider.StartSessionAsync(o, default)).Result;
         Assert.Equal(ProviderErrorKind.Unsupported, ex.Kind);
+    }
+}
+
+public class JsonSchemaLiteTests
+{
+    [Fact]
+    public void Numeric_bounds_declared_as_integers_are_enforced_without_throwing()
+    {
+        // Tool schemas are built in code with int literals; the bounds must not depend on the node's CLR type.
+        var schema = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["n"] = new JsonObject { ["type"] = "integer", ["minimum"] = 0, ["maximum"] = 3600 },
+                ["s"] = new JsonObject { ["type"] = "string", ["minLength"] = 2L, ["maxLength"] = 4.0 },
+            },
+        };
+        static JsonElement J(string s) => JsonDocument.Parse(s).RootElement;
+        Assert.Empty(AgentWorkspace.Mcp.JsonSchemaLite.Validate(schema, J("{\"n\":30,\"s\":\"abc\"}")));
+        Assert.Single(AgentWorkspace.Mcp.JsonSchemaLite.Validate(schema, J("{\"n\":-1}")));
+        Assert.Single(AgentWorkspace.Mcp.JsonSchemaLite.Validate(schema, J("{\"n\":4000}")));
+        Assert.Single(AgentWorkspace.Mcp.JsonSchemaLite.Validate(schema, J("{\"s\":\"abcde\"}")));
     }
 }

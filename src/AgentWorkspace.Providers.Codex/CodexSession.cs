@@ -13,13 +13,15 @@ namespace AgentWorkspace.Providers.Codex;
 /// <summary>One Codex app-server process hosting one thread. Turns are strictly sequential.</summary>
 public sealed class CodexSession : IAgentSession
 {
-    private sealed record Pending(string IdRaw, string Method);
+    private sealed record Pending(string IdRaw, string Method, CodexPolicy.Decision Decision, string Tool, string Summary);
 
     private readonly CodexRpc _rpc;
     private readonly SessionOptions _options;
     private readonly ISecretRedactor _redactor;
     private readonly CodexMapperState _state = new();
     private readonly ConcurrentDictionary<string, Pending> _pending = new();
+    /// <summary>Request kinds the user answered with "always allow". Only ever upgrades Ask; a Deny policy is never overridden.</summary>
+    private readonly ConcurrentDictionary<string, byte> _sessionGrants = new();
     private volatile Channel<AgentEvent>? _turn;
     private int _turnActive;
     private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(60);
@@ -146,6 +148,12 @@ public sealed class CodexSession : IAgentSession
 
     private void Decide(string idRaw, string method, CodexPolicy.Decision d, string tool, string summary, JsonElement p)
     {
+        if (d.Level == PermissionLevel.Ask && _sessionGrants.ContainsKey(d.GrantKey))
+        {
+            _ = _rpc.RespondAsync(idRaw, new JsonObject { ["decision"] = "accept" });
+            Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Allow, $"user always allows {d.Reason} in this session"));
+            return;
+        }
         switch (d.Level)
         {
             case PermissionLevel.Allow:
@@ -157,7 +165,7 @@ public sealed class CodexSession : IAgentSession
                 Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Deny, $"policy denies {d.Reason}"));
                 break;
             default:
-                _pending[idRaw] = new Pending(idRaw, method);
+                _pending[idRaw] = new Pending(idRaw, method, d, tool, summary);
                 Emit(new ApprovalRequested(idRaw, d.Category, tool, summary, _redactor.Redact(Truncate(p.GetRawText()))));
                 break;
         }
@@ -166,8 +174,22 @@ public sealed class CodexSession : IAgentSession
     public async Task<bool> RespondToApprovalAsync(string providerRequestId, ApprovalDecision decision, string? reason = null)
     {
         if (_rpc.IsClosed || !_pending.TryRemove(providerRequestId, out var pending)) return false;
-        var value = decision switch { ApprovalDecision.Allow => "accept", ApprovalDecision.Cancelled => "cancel", _ => "decline" };
-        try { await _rpc.RespondAsync(pending.IdRaw, new JsonObject { ["decision"] = value }).ConfigureAwait(false); }
+        var value = decision switch { ApprovalDecision.Allow or ApprovalDecision.AllowAlways => "accept", ApprovalDecision.Cancelled => "cancel", _ => "decline" };
+        if (decision == ApprovalDecision.AllowAlways) _sessionGrants[pending.Decision.GrantKey] = 0;
+        try
+        {
+            await _rpc.RespondAsync(pending.IdRaw, new JsonObject { ["decision"] = value }).ConfigureAwait(false);
+            if (decision == ApprovalDecision.AllowAlways)
+            {
+                // Requests of the same kind that are already waiting are covered by the answer as well.
+                foreach (var (id, other) in _pending)
+                {
+                    if (other.Decision.GrantKey != pending.Decision.GrantKey || !_pending.TryRemove(id, out _)) continue;
+                    await _rpc.RespondAsync(other.IdRaw, new JsonObject { ["decision"] = "accept" }).ConfigureAwait(false);
+                    Emit(new ApprovalAutoResolved(id, other.Decision.Category, other.Tool, other.Summary, ApprovalDecision.Allow, $"user always allows {other.Decision.Reason} in this session"));
+                }
+            }
+        }
         catch (ProviderException) { return false; }
         return true;
     }

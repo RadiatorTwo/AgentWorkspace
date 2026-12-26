@@ -18,7 +18,10 @@ public sealed class ClaudeSession : IAgentSession
     private readonly ISecretRedactor _redactor;
     private readonly IReadOnlyList<string> _roots;
     private readonly ClaudeMapperState _state = new();
-    private readonly ConcurrentDictionary<string, JsonElement> _pendingApprovals = new();
+    private sealed record Pending(JsonElement Input, string GrantKey, PermissionCategory Category, string Tool, string Summary, string Reason);
+    private readonly ConcurrentDictionary<string, Pending> _pendingApprovals = new();
+    /// <summary>Request kinds the user answered with "always allow". Only ever upgrades Ask; a Deny policy is never overridden.</summary>
+    private readonly ConcurrentDictionary<string, byte> _sessionGrants = new();
     private readonly Task _reader;
     private readonly List<string> _recentStderr = [];
     private volatile Channel<AgentEvent>? _turn;
@@ -132,6 +135,12 @@ public sealed class ClaudeSession : IAgentSession
         var input = req.TryGetProperty("input", out var inp) ? inp.Clone() : JsonDocument.Parse("{}").RootElement.Clone();
         var c = ClaudePolicy.Classify(_options.Permissions, tool, input, _roots);
         var summary = _redactor.Redact(c.Summary);
+        if (c.Level == PermissionLevel.Ask && _sessionGrants.ContainsKey(c.GrantKey))
+        {
+            await WriteDecisionAsync(requestId, input, true, null).ConfigureAwait(false);
+            Emit(new ApprovalAutoResolved(requestId, c.Category, tool, summary, ApprovalDecision.Allow, $"user always allows {c.Reason} in this session"));
+            return;
+        }
         switch (c.Level)
         {
             case PermissionLevel.Allow:
@@ -143,7 +152,7 @@ public sealed class ClaudeSession : IAgentSession
                 Emit(new ApprovalAutoResolved(requestId, c.Category, tool, summary, ApprovalDecision.Deny, $"policy denies {c.Reason}"));
                 break;
             default:
-                _pendingApprovals[requestId] = input;
+                _pendingApprovals[requestId] = new Pending(input, c.GrantKey, c.Category, tool, summary, c.Reason);
                 Emit(new ApprovalRequested(requestId, c.Category, tool, summary, _redactor.Redact(input.GetRawText())));
                 break;
         }
@@ -159,8 +168,19 @@ public sealed class ClaudeSession : IAgentSession
 
     public async Task<bool> RespondToApprovalAsync(string providerRequestId, ApprovalDecision decision, string? reason = null)
     {
-        if (_dead || !_pendingApprovals.TryRemove(providerRequestId, out var input)) return false;
-        await WriteDecisionAsync(providerRequestId, input, decision == ApprovalDecision.Allow, reason ?? (decision == ApprovalDecision.Cancelled ? "The approval request was cancelled." : "Denied by the user.")).ConfigureAwait(false);
+        if (_dead || !_pendingApprovals.TryRemove(providerRequestId, out var pending)) return false;
+        if (decision == ApprovalDecision.AllowAlways) _sessionGrants[pending.GrantKey] = 0;
+        await WriteDecisionAsync(providerRequestId, pending.Input, decision is ApprovalDecision.Allow or ApprovalDecision.AllowAlways, reason ?? (decision == ApprovalDecision.Cancelled ? "The approval request was cancelled." : "Denied by the user.")).ConfigureAwait(false);
+        if (decision == ApprovalDecision.AllowAlways)
+        {
+            // Requests of the same kind that are already waiting are covered by the answer as well.
+            foreach (var (id, other) in _pendingApprovals)
+            {
+                if (other.GrantKey != pending.GrantKey || !_pendingApprovals.TryRemove(id, out _)) continue;
+                await WriteDecisionAsync(id, other.Input, true, null).ConfigureAwait(false);
+                Emit(new ApprovalAutoResolved(id, other.Category, other.Tool, other.Summary, ApprovalDecision.Allow, $"user always allows {other.Reason} in this session"));
+            }
+        }
         return true;
     }
 

@@ -343,6 +343,7 @@ public sealed partial class ApprovalItemViewModel(ApprovalRequest request, Appro
     [ObservableProperty] private string _stateText = request.State.ToString();
     public void Update(ApprovalRequest r) { Request = r; StateText = r.State.ToString(); }
     [RelayCommand] private Task Allow() => owner.ResolveAsync(this, ApprovalDecision.Allow);
+    [RelayCommand] private Task AllowAlways() => owner.ResolveAsync(this, ApprovalDecision.AllowAlways);
     [RelayCommand] private Task Deny() => owner.ResolveAsync(this, ApprovalDecision.Deny);
 
     private static string Pretty(string json)

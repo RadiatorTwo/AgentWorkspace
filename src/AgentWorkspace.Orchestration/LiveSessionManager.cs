@@ -142,11 +142,13 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
                     if (taskId != null) await TryTransitionAsync(taskId, TaskState.WaitingForApproval, $"waiting for approval: {a.ToolName}").ConfigureAwait(false);
                     break;
                 }
-            case ApprovalAutoResolved { Decision: ApprovalDecision.Cancelled } c:
+            case ApprovalAutoResolved c:
+                // Only relevant for a request that was shown to the user: the provider cancelled it, or an "always allow" answer covered it.
                 if (live.Approvals.TryRemove(c.ProviderRequestId, out var approvalId))
                 {
                     _approvalIndex.TryRemove(approvalId, out _);
-                    if (await approvals.ResolveAsync(approvalId, ApprovalState.Cancelled).ConfigureAwait(false))
+                    var resolved = c.Decision switch { ApprovalDecision.Allow or ApprovalDecision.AllowAlways => ApprovalState.Allowed, ApprovalDecision.Deny => ApprovalState.Denied, _ => ApprovalState.Cancelled };
+                    if (await approvals.ResolveAsync(approvalId, resolved).ConfigureAwait(false))
                         await PublishApprovalAsync(approvalId).ConfigureAwait(false);
                     if (taskId != null && live.Approvals.IsEmpty) await TryTransitionAsync(taskId, TaskState.Running, null).ConfigureAwait(false);
                 }
@@ -186,7 +188,7 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
             if (await approvals.ResolveAsync(approvalId, ApprovalState.Stale).ConfigureAwait(false)) await PublishApprovalAsync(approvalId).ConfigureAwait(false);
             return false;
         }
-        var state = decision switch { ApprovalDecision.Allow => ApprovalState.Allowed, ApprovalDecision.Deny => ApprovalState.Denied, _ => ApprovalState.Cancelled };
+        var state = decision switch { ApprovalDecision.Allow or ApprovalDecision.AllowAlways => ApprovalState.Allowed, ApprovalDecision.Deny => ApprovalState.Denied, _ => ApprovalState.Cancelled };
         if (!await approvals.ResolveAsync(approvalId, state).ConfigureAwait(false)) return false; // already resolved elsewhere
         live.Approvals.TryRemove(idx.ProviderRequestId, out _);
         var delivered = await live.Session.RespondToApprovalAsync(idx.ProviderRequestId, decision).ConfigureAwait(false);
