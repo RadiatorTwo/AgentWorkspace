@@ -23,7 +23,7 @@ public sealed record QueueWait(string Label, string Detail);
 /// </summary>
 public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProjectStore projects, ISessionStore sessions, LiveSessionManager live,
     OrchestrationEvents events, OrchestrationOptions options, GitReader git, INotificationSink notify, ISettingsStore settings, IClock clock,
-    IProviderRegistry providers, ProviderLimitTracker limits, ILogger<TaskScheduler> logger) : IAsyncDisposable
+    IProviderRegistry providers, ProviderLimitTracker limits, ILogger<TaskScheduler> logger, TimeProvider? time = null) : IAsyncDisposable
 {
     private sealed class Running
     {
@@ -97,7 +97,10 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             else if (deps.FirstOrDefault(d => d.State == TaskState.Failed) is { } failed)
                 await FinishWithoutRunAsync(t, TaskState.Failed, "failed", $"dependency {failed.Id} failed").ConfigureAwait(false);
             else if (deps.All(d => d.State == TaskState.Completed))
-                events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed").ConfigureAwait(false));
+            {
+                try { events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed", expectedFrom: [TaskState.WaitingForDependency]).ConfigureAwait(false)); }
+                catch (IllegalTransitionException) { /* cancelled or held since it was listed; leave it as it is */ }
+            }
         }
         var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
         var waits = new Dictionary<string, QueueWait>();
@@ -231,6 +234,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         try
         {
             var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false) ?? throw new InvalidOperationException("workflow missing");
+            // Without a conversation to resume the worker knows nothing of the task this one follows up on. That includes a session that never got to start.
+            var continuesTaskId = session?.ProviderSessionId == null ? t.ContinuesTaskId : null;
             if (session == null)
             {
                 var now = clock.UtcNow;
@@ -250,7 +255,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             running = running with { AttemptCount = attempt.Number };
             events.RaiseTaskChanged(running);
             if (cut != null) notify.Notify(NotificationSeverity.Warning, "Task restarted after usage limit", $"{t.Title}: {cutProvider ?? "unknown"} → {agent.ProviderId}", agent.ProviderId);
-            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null));
+            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null, continuesTaskId));
         }
         catch (Exception ex)
         {
@@ -260,8 +265,10 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         }
     }
 
-    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut)
+    /// <param name="continuesTaskId">The task whose context the prompt must contain, or null if there is none or the session already has it.</param>
+    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut, string? continuesTaskId)
     {
+        var timeoutReason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted";
         var observed = new HashSet<string>(PathCanonicalizer.Comparer);
         var finalState = TaskState.Failed; string status = "failed"; string? reason = null; string finalText = ""; string? providerSessionId = null;
         bool limitError = false, limitCut = false;
@@ -279,10 +286,13 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var prereqs = new List<(TaskRecord, TaskResult?)>();
             foreach (var d in t.DependsOn)
                 if (await store.GetTaskAsync(d).ConfigureAwait(false) is { } dt) prereqs.Add((dt, await store.GetLatestResultAsync(d).ConfigureAwait(false)));
-            var prompt = Prompts.WorkerTask(t, prereqs, afterLimitCut);
+            (TaskRecord, TaskResult?)? continues = null;
+            if (continuesTaskId != null && await store.GetTaskAsync(continuesTaskId).ConfigureAwait(false) is { } source)
+                continues = (source, await store.GetLatestResultAsync(source.Id).ConfigureAwait(false));
+            var prompt = Prompts.WorkerTask(t, prereqs, afterLimitCut, continues);
             await live.AppendAsync(session.Id, MessageRole.Orchestrator, "message", prompt).ConfigureAwait(false);
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)), time ?? TimeProvider.System);
             using var reg = timeout.Token.Register(() => { entry.TimedOut = true; entry.Cts.Cancel(); });
             var done = await live.RunTurnAsync(session.Id, prompt, t.Id, entry.Cts.Token, e =>
             {
@@ -296,7 +306,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             switch (done.Outcome)
             {
                 case TurnOutcome.Completed: finalState = TaskState.Completed; status = "completed"; break;
-                case TurnOutcome.Interrupted when entry.TimedOut: finalState = TaskState.Failed; status = "failed"; reason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted"; break;
+                case TurnOutcome.Interrupted when entry.TimedOut: finalState = TaskState.Failed; status = "failed"; reason = timeoutReason; break;
                 case TurnOutcome.Interrupted when entry.CancelReason != null: finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; break;
                 case TurnOutcome.Interrupted: finalState = TaskState.Interrupted; status = "interrupted"; reason = entry.UserInterrupt ? "interrupted by the user" : done.Error ?? "interrupted"; break;
                 default: finalState = TaskState.Failed; status = "failed"; reason = done.Error ?? "provider turn failed"; break;
@@ -339,10 +349,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 if (!entry.StopRequested && t.LimitRestarts < options.MaxUsageLimitRestarts
                     && await TryRequeueAfterLimitCutAsync(entry, t, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false))
                     return;
-                // A stop that was asked for wins over the limit.
+                // A stop that was asked for, or the time limit, wins over the usage limit.
                 if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
                 else if (entry.UserInterrupt) { finalState = TaskState.Interrupted; status = "interrupted"; reason = "interrupted by the user"; }
-                else if (!entry.TimedOut)
+                else if (entry.TimedOut)
+                {
+                    reason = timeoutReason;
+                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
+                }
+                else
                 {
                     reason = $"usage limit reached on {agent.ProviderId}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
                     notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.UsageLimit}", reason, agent.ProviderId);

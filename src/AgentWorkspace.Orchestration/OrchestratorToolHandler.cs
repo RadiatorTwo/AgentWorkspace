@@ -354,7 +354,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
         {
             Id = Ids.New("tsk"), WorkflowId = c.Workflow.Id, ProjectId = c.Project.Id, AgentId = agent.Id, Title = title, Instructions = message, WorkingDirectory = source.WorkingDirectory,
             Intent = intent, FileScope = source.FileScope, Fingerprint = TaskScheduler.Fingerprint(agent.Id, title, message + source.Id, source.WorkingDirectory, intent),
-            WorkerSessionId = source.WorkerSessionId, CreatedAt = now, UpdatedAt = now,
+            WorkerSessionId = source.WorkerSessionId, ContinuesTaskId = source.Id, CreatedAt = now, UpdatedAt = now,
         };
         var (created, dup) = await store.CreateTaskAsync(task).ConfigureAwait(false);
         if (!dup) { events.RaiseTaskChanged(created); engine.Value.RecordActivity(c.Workflow.Id); }

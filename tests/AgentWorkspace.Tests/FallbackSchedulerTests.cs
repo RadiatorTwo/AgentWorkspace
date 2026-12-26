@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using AgentWorkspace.Core.Abstractions;
@@ -341,20 +342,22 @@ public class FallbackSchedulerTests
     {
         await using var h = await StartWithLimitedPrimaryAsync();
         var gate = new Gate(); h.Worker2.Handler = gate.Handler;
-        var finished = 0;
-        h.Scheduler.TaskFinished += _ => Interlocked.Increment(ref finished);
+        var finished = new ConcurrentQueue<string>();
+        h.Scheduler.TaskFinished += t => finished.Enqueue(t.Id);
         var (_, wf, token) = await h.OpenCoordinatorAsync();
         var id = await DelegateAsync(h, token, "dev", "A");
         await gate.Started("A"); // the restart is running
-        Assert.Equal(0, Volatile.Read(ref finished));
+        Assert.Empty(finished);
         Assert.Empty(await h.Tasks.ListDeliveriesAsync(wf.Id));
         Assert.Null(await h.Tasks.GetLatestResultAsync(id));
         gate.Release("A");
         await h.WaitForStateAsync(id, TaskState.Completed);
-        await TestHost.EventuallyAsync(() => Task.FromResult(Volatile.Read(ref finished)), n => n > 0, what: "TaskFinished");
-        await IdleAsync(h); // a duplicate would arrive later than the first one
-        Assert.Equal(1, Volatile.Read(ref finished));
-        Assert.Equal(id, Assert.Single(await h.Tasks.ListDeliveriesAsync(wf.Id)).TaskId);
+        // A duplicate would arrive later than the first one: a whole further task gives it the time to do so.
+        gate.Release("B");
+        var other = await DelegateAsync(h, token, "dev", "B");
+        await TestHost.EventuallyAsync(() => Task.FromResult(finished.Contains(other)), x => x, what: "TaskFinished of the second task");
+        Assert.Equal([id, other], finished);
+        Assert.Equal([id, other], (await h.Tasks.ListDeliveriesAsync(wf.Id)).Select(d => d.TaskId).OrderBy(x => x == other));
     }
 
     [Fact]
@@ -699,6 +702,64 @@ public class FallbackSchedulerTests
     }
 
     [Fact]
+    public async Task Cancel_that_overlaps_the_release_of_a_dependent_task_is_not_undone()
+    {
+        Action? beforeQueued = null;
+        await using var h = await TestHost.StartAsync(services: s => s.AddSingleton<ITaskStore>(sp =>
+            TransitionHook.Wrap(ActivatorUtilities.CreateInstance<TaskStore>(sp), to => { if (to == TaskState.Queued) Interlocked.Exchange(ref beforeQueued, null)?.Invoke(); })));
+        var gate = new Gate(); h.Worker.Handler = gate.Handler;
+        var ct = TestContext.Current.CancellationToken;
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var a = await DelegateAsync(h, token, "dev", "A");
+        await gate.Started("A");
+        var b = (await h.CallAsync(token, "delegate_task", T("dev", "B", "read", a)))["task_id"]!.GetValue<string>();
+        Assert.Equal(TaskState.WaitingForDependency, (await h.Tasks.GetTaskAsync(b))!.State);
+        // The dispatch pass has read the task as waiting; now it is cancelled before the pass writes Queued.
+        var cancelled = false;
+        beforeQueued = () => cancelled = Task.Run(() => h.Scheduler.CancelAsync(b, "not needed"), ct).Wait(TimeSpan.FromSeconds(15), ct);
+        gate.Release("A");
+        await h.WaitForStateAsync(b, TaskState.Cancelled);
+        // A further task runs, so the refused transition has not stopped the scheduler, and by its end B would have been started.
+        gate.Release("C"); gate.Release("B");
+        await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "C"), TaskState.Completed);
+        Assert.True(cancelled);
+        Assert.Equal([TaskState.WaitingForDependency, TaskState.Cancelled], (await h.Tasks.ListTransitionsAsync(b)).Select(x => x.To));
+        Assert.DoesNotContain("start:B", gate.Log);
+        lock (h.Sink.Items) Assert.DoesNotContain(h.Sink.Items, i => i.Title == "Scheduler error");
+    }
+
+    /// <summary>Timers created through it fire only on request.</summary>
+    private sealed class ManualTimers : TimeProvider
+    {
+        private readonly ConcurrentQueue<Action> _timers = new();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            _timers.Enqueue(() => callback(state));
+            return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        public void FireOnlyTimer() => Assert.Single(_timers)();
+    }
+
+    [Fact]
+    public async Task Timeout_wins_over_a_limit_cut_and_raises_an_error()
+    {
+        var timers = new ManualTimers();
+        await using var h = await TestHost.StartAsync(services: s => s.AddSingleton<TimeProvider>(timers));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Worker.Handler = (_, _, ct) => LimitCutOnceStopped(started, ct);
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2")] });
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = await DelegateAsync(h, token, "dev", "A");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken);
+        timers.FireOnlyTimer();
+        var t = await h.WaitForStateAsync(id, TaskState.Failed);
+        Assert.Equal(("task timeout of 120 minutes exceeded; the turn was interrupted", 0), (t.StateReason, t.LimitRestarts));
+        lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Error, "dev: Timeout", t.StateReason), Assert.Single(h.Sink.Items, i => i.Severity == NotificationSeverity.Error));
+        await IdleAsync(h);
+        Assert.Equal(0, h.Worker2.TurnCount);
+    }
+
+    [Fact]
     public async Task Task_that_lost_its_runner_can_still_be_cancelled()
     {
         await using var h = await TestHost.StartAsync();
@@ -768,5 +829,138 @@ public class FallbackSchedulerTests
             yield return new FileOperationObserved("cut.txt", "edit");
             await foreach (var e in LimitCut()) yield return e;
         }
+    }
+
+    // ---------------------------------------------------------------- follow-up tasks
+
+    private const string Message = "also check the tests";
+
+    private static IAsyncEnumerable<AgentEvent> DidA() => MockSession.Reply("ok", """{"summary": "did A", "evidence": "saw A"}""");
+
+    /// <summary>"dev" with this chain after mockw, and task "A" completed on the first usable provider.</summary>
+    private static async Task<(TestHost Host, string Token, TaskRecord Source)> StartWithFinishedTaskAsync(bool primaryBlocked, params AgentFallback[] fallbacks)
+    {
+        var h = await TestHost.StartAsync();
+        h.Worker.Handler = h.Worker2.Handler = (_, _, _) => DidA();
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = fallbacks });
+        if (primaryBlocked) Block(h, "mockw", TimeSpan.FromHours(1));
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var source = await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "A"), TaskState.Completed);
+        await IdleAsync(h);
+        Assert.Equal(primaryBlocked ? "mockw2" : "mockw", await ProviderOfAsync(h, source));
+        return (h, token, source);
+    }
+
+    private static void Unblock(TestHost h, string providerId)
+    {
+        var limits = h.Services.GetRequiredService<ProviderLimitTracker>();
+        limits.Report(providerId, new UsageLimitStatus("t", false, null, ""));
+        Assert.Null(limits.BlockedUntil(providerId));
+    }
+
+    private static async Task<string> FollowUpAsync(TestHost h, string token, TaskRecord source) =>
+        (await h.CallAsync(token, "send_agent_message", new() { ["task_id"] = source.Id, ["message"] = Message }))["task_id"]!.GetValue<string>();
+
+    private static void AssertHasSourceContext(string prompt)
+    {
+        foreach (var part in new[] { "continues", "\"A\"", "do A", "did A", "saw A", Message }) Assert.Contains(part, prompt);
+        Assert.True(prompt.IndexOf("saw A", StringComparison.Ordinal) < prompt.IndexOf(Message, StringComparison.Ordinal), prompt);
+    }
+
+    [Fact]
+    public async Task Follow_up_stays_on_the_sessions_provider_even_when_the_primary_is_free()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: true, new AgentFallback("mockw2", "mock-default", "low"));
+        await using var _ = h;
+        var conversation = (await h.Sessions.GetSessionAsync(source.WorkerSessionId!))!.ProviderSessionId;
+        Unblock(h, "mockw");
+        // The chain entry decides about model and effort, not what the session ran with before.
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2", "mock-default", "high")] });
+        var t = await h.WaitForStateAsync(await FollowUpAsync(h, token, source), TaskState.Completed);
+        Assert.Equal((source.Id, source.WorkerSessionId), (t.ContinuesTaskId, t.WorkerSessionId));
+        Assert.Equal(0, h.Worker.TurnCount);
+        var session = h.Worker2.Sessions.Last();
+        Assert.NotNull(conversation);
+        Assert.Equal((conversation, "high"), (session.Options.ResumeProviderSessionId, session.Options.Effort));
+        var prompt = Assert.Single(session.Prompts);
+        Assert.Equal(Prompts.WorkerTask(t, []), prompt);
+        Assert.DoesNotContain("do A", prompt);
+    }
+
+    [Fact]
+    public async Task Follow_up_on_a_blocked_session_provider_gets_a_fresh_session_with_the_source_context()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: false, new AgentFallback("mockw2"));
+        await using var _ = h;
+        Block(h, "mockw", TimeSpan.FromHours(1));
+        var t = await h.WaitForStateAsync(await FollowUpAsync(h, token, source), TaskState.Completed);
+        Assert.Equal("mockw2", await ProviderOfAsync(h, t));
+        Assert.NotEqual(source.WorkerSessionId, t.WorkerSessionId);
+        Assert.Equal(1, h.Worker.TurnCount);
+        var session = Assert.Single(h.Worker2.Sessions);
+        Assert.Null(session.Options.ResumeProviderSessionId);
+        var prompt = Assert.Single(session.Prompts);
+        AssertHasSourceContext(prompt);
+        Assert.DoesNotContain("usage limit", prompt);
+    }
+
+    [Fact]
+    public async Task Follow_up_prefers_its_session_provider_after_it_left_the_chain()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: true, new AgentFallback("mockw2", "mock-default", "high"));
+        await using var _ = h;
+        Unblock(h, "mockw");
+        await SetAgentAsync(h, h.Agent("dev") with { Model = "primary-only", Effort = "primary-effort" });
+        var t = await h.WaitForStateAsync(await FollowUpAsync(h, token, source), TaskState.Completed);
+        Assert.Equal(source.WorkerSessionId, t.WorkerSessionId);
+        Assert.Equal(0, h.Worker.TurnCount);
+        var options = h.Worker2.Sessions.Last().Options;
+        Assert.NotNull(options.ResumeProviderSessionId);
+        Assert.Equal(("mock-default", "high"), (options.Model, options.Effort)); // as the session ran before
+    }
+
+    [Fact]
+    public async Task Follow_up_cut_off_by_a_limit_keeps_the_source_context_on_restart()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: false, new AgentFallback("mockw2"));
+        await using var _ = h;
+        h.Worker.Handler = (_, _, _) => LimitCut();
+        var t = await h.WaitForStateAsync(await FollowUpAsync(h, token, source), TaskState.Completed);
+        Assert.Equal(1, t.LimitRestarts);
+        Assert.Equal("mockw2", await ProviderOfAsync(h, t));
+        Assert.DoesNotContain("do A", Assert.Single(h.Worker.Sessions.Last().Prompts)); // resumed its session
+        var prompt = Assert.Single(Assert.Single(h.Worker2.Sessions).Prompts);
+        AssertHasSourceContext(prompt);
+        Assert.Contains("usage limit", prompt);
+        Assert.Contains("partial changes", prompt);
+    }
+
+    [Fact]
+    public async Task Follow_up_whose_fresh_session_never_started_gets_the_source_context_on_retry()
+    {
+        var (h, token, source) = await StartWithFinishedTaskAsync(primaryBlocked: false, new AgentFallback("mockw2"));
+        await using var _ = h;
+        Block(h, "mockw", TimeSpan.FromHours(1));
+        h.Worker2.StartFailure = _ => new ProviderException(ProviderErrorKind.AuthenticationRequired, "not signed in");
+        var id = await FollowUpAsync(h, token, source);
+        await h.WaitForStateAsync(id, TaskState.Failed);
+        await IdleAsync(h);
+        h.Worker2.StartFailure = null;
+        await h.Scheduler.RetryAsync(id, null, userDecision: true);
+        await h.WaitForStateAsync(id, TaskState.Completed);
+        // The task has a session record by now, but nothing was ever said in it.
+        AssertHasSourceContext(Assert.Single(Assert.Single(h.Worker2.Sessions).Prompts));
+    }
+
+    [Fact]
+    public void Source_context_is_clipped()
+    {
+        static TaskRecord Task(string id, string instructions) => new() { Id = id, WorkflowId = "w", ProjectId = "p", AgentId = "dev", Title = id, Instructions = instructions, WorkingDirectory = "d", Fingerprint = "f" };
+        var result = new TaskResult { TaskId = "t0", AttemptId = "a", Status = "completed", Summary = new string('s', 4001), Evidence = new string('e', 4002) };
+        var prompt = Prompts.WorkerTask(Task("t1", new string('m', 5000)), [], continues: (Task("t0", new string('i', 4003)), result));
+        Assert.Contains(new string('s', 4000) + "… [truncated, 1 more", prompt);
+        Assert.Contains(new string('e', 4000) + "… [truncated, 2 more", prompt);
+        Assert.Contains(new string('i', 4000) + "… [truncated, 3 more", prompt);
+        Assert.Contains(new string('m', 5000), prompt); // the message itself is never shortened
     }
 }
