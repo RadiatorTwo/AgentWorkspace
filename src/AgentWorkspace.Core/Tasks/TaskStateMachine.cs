@@ -7,9 +7,9 @@ public static class TaskStateMachine
         [TaskState.Created] = [TaskState.Queued, TaskState.WaitingForDependency, TaskState.Cancelled],
         [TaskState.WaitingForDependency] = [TaskState.Queued, TaskState.Cancelled, TaskState.Failed, TaskState.Paused],
         [TaskState.Queued] = [TaskState.Running, TaskState.Cancelled, TaskState.Paused, TaskState.WaitingForDependency, TaskState.Failed],
-        [TaskState.Running] = [TaskState.WaitingForApproval, TaskState.WaitingForInput, TaskState.Review, TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
-        [TaskState.WaitingForApproval] = [TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted, TaskState.Completed],
-        [TaskState.WaitingForInput] = [TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
+        [TaskState.Running] = [TaskState.Queued, TaskState.WaitingForApproval, TaskState.WaitingForInput, TaskState.Review, TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
+        [TaskState.WaitingForApproval] = [TaskState.Queued, TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted, TaskState.Completed],
+        [TaskState.WaitingForInput] = [TaskState.Queued, TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
         [TaskState.Review] = [TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Queued],
         [TaskState.Paused] = [TaskState.Queued, TaskState.WaitingForDependency, TaskState.Cancelled],
         // Explicit retry / recovery decisions only:

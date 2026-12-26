@@ -58,6 +58,7 @@ public sealed class AgentStore(Database db) : IAgentStore
         Id = r.S("id"), Name = r.S("name"), ProviderId = r.S("provider_id"), Model = r.S("model"), Effort = r.S("effort"), ModelPreference = r.S("model_preference"),
         RoleType = r.En<AgentRoleType>("role_type"), Prompt = r.S("prompt"), Permissions = Json.From<PermissionPolicy>(r.S("permissions_json")),
         MaxConcurrency = r.I("max_concurrency"), ProjectId = r.Str("project_id"), TemplateId = r.Str("template_id"),
+        Fallbacks = Json.From<List<AgentFallback>>(r.S("fallbacks_json")),
     };
 
     public Task<IReadOnlyList<AgentDefinition>> ListAgentsAsync() => db.ReadAsync<IReadOnlyList<AgentDefinition>>(c => c.Query(null, "SELECT * FROM agents ORDER BY rowid;", Map));
@@ -66,11 +67,11 @@ public sealed class AgentStore(Database db) : IAgentStore
     public Task UpsertAgentAsync(AgentDefinition a) => db.WriteAsync((c, tx) =>
     {
         c.Exec(tx, """
-            INSERT INTO agents(id,name,provider_id,model,effort,model_preference,role_type,prompt,permissions_json,max_concurrency,project_id,template_id)
-            VALUES ($id,$n,$p,$m,$e,$mp,$r,$pr,$pe,$mc,$pj,$t)
-            ON CONFLICT(id) DO UPDATE SET name=$n, provider_id=$p, model=$m, effort=$e, model_preference=$mp, role_type=$r, prompt=$pr, permissions_json=$pe, max_concurrency=$mc, project_id=$pj, template_id=$t;
+            INSERT INTO agents(id,name,provider_id,model,effort,model_preference,role_type,prompt,permissions_json,max_concurrency,project_id,template_id,fallbacks_json)
+            VALUES ($id,$n,$p,$m,$e,$mp,$r,$pr,$pe,$mc,$pj,$t,$fb)
+            ON CONFLICT(id) DO UPDATE SET name=$n, provider_id=$p, model=$m, effort=$e, model_preference=$mp, role_type=$r, prompt=$pr, permissions_json=$pe, max_concurrency=$mc, project_id=$pj, template_id=$t, fallbacks_json=$fb;
             """, ("$id", a.Id), ("$n", a.Name), ("$p", a.ProviderId), ("$m", a.Model), ("$e", a.Effort), ("$mp", a.ModelPreference), ("$r", a.RoleType.ToString()),
-            ("$pr", a.Prompt), ("$pe", Json.To(a.Permissions)), ("$mc", a.MaxConcurrency), ("$pj", a.ProjectId), ("$t", a.TemplateId));
+            ("$pr", a.Prompt), ("$pe", Json.To(a.Permissions)), ("$mc", a.MaxConcurrency), ("$pj", a.ProjectId), ("$t", a.TemplateId), ("$fb", Json.To(a.Fallbacks)));
     });
 
     public Task DeleteAgentAsync(string id) => db.WriteAsync((c, tx) =>

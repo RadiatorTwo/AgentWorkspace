@@ -28,6 +28,15 @@ public class CoreTests
         Assert.Empty(TaskStateMachine.Transitions[TaskState.Completed]);
     }
 
+    [Theory]
+    [InlineData(TaskState.Running)]
+    [InlineData(TaskState.WaitingForApproval)]
+    [InlineData(TaskState.WaitingForInput)]
+    public void Active_states_can_return_to_queue(TaskState from) => Assert.True(TaskStateMachine.CanTransition(from, TaskState.Queued));
+
+    [Fact]
+    public void Completed_still_cannot_be_requeued() => Assert.False(TaskStateMachine.CanTransition(TaskState.Completed, TaskState.Queued));
+
     [Fact]
     public async Task Store_persists_transitions_transactionally_and_rejects_illegal_ones()
     {
@@ -67,7 +76,7 @@ public class CoreTests
         await using var again = new Database(path);
         await again.InitializeAsync();   // reopening applies no migration twice
         Assert.Equal("1", await new SettingsStore(again).GetAsync("a"));
-        Assert.Equal(1L, await again.ReadAsync(c => (long)c.CreateCommandText("SELECT COUNT(*) FROM schema_migrations;")!));
+        Assert.Equal(2L, await again.ReadAsync(c => (long)c.CreateCommandText("SELECT COUNT(*) FROM schema_migrations;")!));
     }
 
     [Fact]
