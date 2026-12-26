@@ -14,6 +14,9 @@ namespace AgentWorkspace.Orchestration;
 
 public enum RecoveryDecision { Retry, MarkFailed, MarkCompleted, Cancel }
 
+/// <summary>Why a queued task has not been dispatched: a short label for lists and a sentence naming the blocker. Derived on every dispatch pass, never persisted.</summary>
+public sealed record QueueWait(string Label, string Detail);
+
 /// <summary>
 /// Persistent task scheduler. Owns task state transitions, dependency resolution, concurrency limits, the
 /// single-writer policy, cancellation, retries and crash recovery. The model never triggers work through chat text.
@@ -36,12 +39,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
 
     private const string PausedKey = "scheduler.paused";
     private readonly ConcurrentDictionary<string, Running> _running = new();
+    private readonly ConcurrentDictionary<string, QueueWait> _waits = new();
     private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly CancellationTokenSource _stop = new();
     private Task? _loop;
 
     public bool Paused { get; private set; }
     public int RunningCount => _running.Count;
+    /// <summary>What a queued task is waiting for, or null if it is not queued or nothing blocks it.</summary>
+    public QueueWait? WaitReason(string taskId) => _waits.GetValueOrDefault(taskId);
     public event Action<TaskRecord>? TaskFinished;
     public event Action<bool>? PausedChanged;
 
@@ -85,14 +91,44 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             else if (deps.All(d => d.State == TaskState.Completed))
                 events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed").ConfigureAwait(false));
         }
-        if (Paused) return;
-
         var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
-        var blockedWriterRoots = new List<IReadOnlyList<string>>();
+        var waits = new Dictionary<string, QueueWait>();
+        try { await DispatchQueuedAsync(queued, waits).ConfigureAwait(false); }
+        finally { await PublishWaitsAsync(queued, waits).ConfigureAwait(false); }
+    }
+
+    /// <summary>Replaces the wait reasons with this pass's result and announces every queued task whose reason changed.</summary>
+    private async Task PublishWaitsAsync(List<TaskRecord> queued, Dictionary<string, QueueWait> waits)
+    {
+        foreach (var id in _waits.Keys) if (!waits.ContainsKey(id)) _waits.TryRemove(id, out _);
         foreach (var t in queued)
         {
-            if (_running.Count >= options.GlobalConcurrency) break;
+            if (!waits.TryGetValue(t.Id, out var w) || (_waits.TryGetValue(t.Id, out var old) && old == w)) continue;
+            _waits[t.Id] = w;
+            // Re-read so a task cancelled or held meanwhile is not announced with its old state.
+            if (await store.GetTaskAsync(t.Id).ConfigureAwait(false) is { State: TaskState.Queued } current) events.RaiseTaskChanged(current);
+            else _waits.TryRemove(t.Id, out _);
+        }
+    }
+
+    private static string Short(string title) => title.Length <= 60 ? title : title[..59] + "…";
+
+    private async Task DispatchQueuedAsync(List<TaskRecord> queued, Dictionary<string, QueueWait> waits)
+    {
+        if (Paused)
+        {
+            foreach (var t in queued) waits[t.Id] = new QueueWait("Scheduler paused", "The scheduler is paused; resume it to start this task.");
+            return;
+        }
+        var blockedWriters = new List<(IReadOnlyList<string> Roots, TaskRecord Task)>();
+        foreach (var t in queued)
+        {
             if (_running.ContainsKey(t.Id)) continue;
+            if (_running.Count >= options.GlobalConcurrency)
+            {
+                waits[t.Id] = new QueueWait("Waiting for free slot", $"All {options.GlobalConcurrency} global task slots are in use.");
+                continue;
+            }
             var agent = await AgentOverrides.GetEffectiveAsync(agents, t.AgentId, t.ProjectId).ConfigureAwait(false);
             var project = await projects.GetAsync(t.ProjectId).ConfigureAwait(false);
             if (agent == null || project == null)
@@ -101,15 +137,35 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 continue;
             }
             var active = _running.Values.ToList();
-            if (active.Count(r => r.ProviderId == agent.ProviderId) >= options.PerProviderConcurrency) continue;
-            if (active.Count(r => r.Task.AgentId == agent.Id) >= Math.Max(1, agent.MaxConcurrency)) continue;
-            if (active.Count(r => r.Task.ProjectId == project.Id) >= options.PerProjectConcurrency) continue;
+            if (active.Count(r => r.ProviderId == agent.ProviderId) >= options.PerProviderConcurrency)
+            {
+                waits[t.Id] = new QueueWait("Waiting for free slot", $"Provider {agent.ProviderId} already runs {options.PerProviderConcurrency} task(s), its limit.");
+                continue;
+            }
+            if (active.FirstOrDefault(r => r.Task.AgentId == agent.Id) is { } sameAgent && active.Count(r => r.Task.AgentId == agent.Id) >= Math.Max(1, agent.MaxConcurrency))
+            {
+                waits[t.Id] = new QueueWait("Waiting for agent", $"{agent.Name} is busy with \"{Short(sameAgent.Task.Title)}\".");
+                continue;
+            }
+            if (active.Count(r => r.Task.ProjectId == project.Id) >= options.PerProjectConcurrency)
+            {
+                waits[t.Id] = new QueueWait("Waiting for free slot", $"This project already runs {options.PerProjectConcurrency} task(s), its limit.");
+                continue;
+            }
             var roots = project.AllDirectories.ToList();
             // A stable-snapshot reader must not jump ahead of a writer that is already waiting for the same roots.
-            if (t.Intent == AccessIntent.Read && t.RequiresStableSnapshot && blockedWriterRoots.Any(b => RootsOverlap(b, roots))) continue;
-            if (active.Any(r => Conflicts(t, roots, r)))
+            if (t.Intent == AccessIntent.Read && t.RequiresStableSnapshot && blockedWriters.FirstOrDefault(b => RootsOverlap(b.Roots, roots)).Task is { } ahead)
             {
-                if (t.Intent == AccessIntent.Write) blockedWriterRoots.Add(roots);
+                waits[t.Id] = new QueueWait("Waiting for writer", $"Needs a stable snapshot; the queued writer \"{Short(ahead.Title)}\" goes first.");
+                continue;
+            }
+            if (active.FirstOrDefault(r => Conflicts(t, roots, r)) is { } blocker)
+            {
+                var writerRuns = blocker.Task.Intent == AccessIntent.Write;
+                waits[t.Id] = writerRuns
+                    ? new QueueWait("Waiting for writer", $"{(t.Intent == AccessIntent.Write ? "Only one writer at a time" : "Needs a stable snapshot")}; the writer \"{Short(blocker.Task.Title)}\" is still running.")
+                    : new QueueWait("Waiting for review", $"\"{Short(blocker.Task.Title)}\" needs a stable snapshot and is still running.");
+                if (t.Intent == AccessIntent.Write) blockedWriters.Add((roots, t));
                 continue;
             }
             await DispatchAsync(t, agent, project, roots).ConfigureAwait(false);
@@ -394,7 +450,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         Paused = paused;
         await settings.SetAsync(PausedKey, paused ? "1" : "0").ConfigureAwait(false);
         PausedChanged?.Invoke(paused);
-        if (!paused) Signal();
+        Signal(); // also when pausing: queued tasks then show that the scheduler is paused
     }
 
     // ---------------------------------------------------------------- recovery

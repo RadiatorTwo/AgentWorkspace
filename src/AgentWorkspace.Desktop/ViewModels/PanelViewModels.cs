@@ -24,17 +24,22 @@ public sealed partial class TaskItemViewModel : ObservableObject
     [ObservableProperty] private string _stateText = "";
     [ObservableProperty] private string _reason = "";
     [ObservableProperty] private string _meta = "";
+    /// <summary>What a not yet started task is waiting for, naming the blocker. Empty when nothing is known to block it.</summary>
+    [ObservableProperty] private string _waitDetail = "";
+    [ObservableProperty] private bool _hasWaitDetail;
     [ObservableProperty] private bool _isRunning;
     [ObservableProperty] private bool _isFailed;
     [ObservableProperty] private bool _isDone;
     [ObservableProperty] private bool _isWaiting;
     [ObservableProperty] private bool _needsDecision;
 
-    public void Update(TaskRecord t, string agentName)
+    public void Update(TaskRecord t, string agentName, string? waitLabel = null, string waitDetail = "")
     {
         Record = t; Title = t.Title; AgentName = agentName; Reason = t.StateReason ?? "";
+        WaitDetail = waitDetail; HasWaitDetail = waitDetail.Length > 0;
         StateText = t.State switch
         {
+            TaskState.Queued when waitLabel != null => waitLabel,
             TaskState.WaitingForDependency => "Waiting for dependency", TaskState.WaitingForApproval => "Waiting for approval", TaskState.WaitingForInput => "Waiting for input",
             TaskState.Paused => "On hold", _ => t.State.ToString(),
         };
@@ -80,6 +85,7 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
         {
             Items.Clear(); _byId.Clear(); Selected = null;
             foreach (var t in all) { var vm = new TaskItemViewModel { Id = t.Id }; vm.Update(t, owner.AgentName(t.AgentId)); _byId[t.Id] = vm; Items.Add(vm); }
+            foreach (var vm in Items) Apply(vm, vm.Record); // second pass: wait details name other tasks
             Recount();
         });
     }
@@ -92,9 +98,23 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
             vm = new TaskItemViewModel { Id = t.Id }; _byId[t.Id] = vm; Items.Insert(0, vm);
             while (Items.Count > MaxItems) { var last = Items[^1]; Items.RemoveAt(Items.Count - 1); _byId.Remove(last.Id); }
         }
-        vm.Update(t, owner.AgentName(t.AgentId));
+        Apply(vm, t);
+        foreach (var d in Items) if (d.Record.State == TaskState.WaitingForDependency && d.Record.DependsOn.Contains(t.Id)) Apply(d, d.Record);
         Recount();
         if (Selected == vm) _ = RefreshDetailAsync();
+    }
+
+    /// <summary>Updates a row including what it waits for: the scheduler's reason for queued tasks, the unfinished dependencies otherwise.</summary>
+    private void Apply(TaskItemViewModel vm, TaskRecord t)
+    {
+        string? label = null; var detail = "";
+        if (t.State == TaskState.Queued && s.Scheduler.WaitReason(t.Id) is { } w) { label = w.Label; detail = w.Detail; }
+        else if (t.State == TaskState.WaitingForDependency)
+        {
+            var open = t.DependsOn.Select(d => _byId.GetValueOrDefault(d)).Where(d => d is { IsDone: false }).Select(d => $"\"{(d!.Title.Length <= 60 ? d.Title : d.Title[..59] + "…")}\"").ToList();
+            if (open.Count > 0) detail = $"Waits for {string.Join(", ", open)} to complete.";
+        }
+        vm.Update(t, owner.AgentName(t.AgentId), label, detail);
     }
 
     private void Recount()
@@ -130,6 +150,7 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
         var md = new StringBuilder();
         md.AppendLine($"### {t.Title}").AppendLine();
         md.AppendLine($"**State:** {sel.StateText}{(string.IsNullOrEmpty(t.StateReason) ? "" : " — " + t.StateReason)}  ");
+        if (sel.HasWaitDetail) md.AppendLine($"**Waiting for:** {sel.WaitDetail}  ");
         md.AppendLine($"**Agent:** {owner.AgentName(t.AgentId)} · **Intent:** {t.Intent} · **Priority:** {t.Priority}  ");
         md.AppendLine($"**Directory:** `{t.WorkingDirectory}`  ");
         if (t.FileScope.Count > 0) md.AppendLine($"**File scope (advisory):** {string.Join(", ", t.FileScope.Select(f => $"`{f}`"))}  ");

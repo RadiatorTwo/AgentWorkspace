@@ -6,6 +6,7 @@ using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Core.Tasks;
 using AgentWorkspace.Orchestration;
 using AgentWorkspace.Tests.Support;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AgentWorkspace.Tests;
 
@@ -126,6 +127,46 @@ public class SchedulerTests
     }
 
     [Fact]
+    public async Task Queued_tasks_say_what_they_wait_for()
+    {
+        await using var h = await TestHost.StartAsync();
+        var gate = new Gate(); h.Worker.Handler = gate.Handler;
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var changed = new ConcurrentQueue<string>();
+        h.Services.GetRequiredService<OrchestrationEvents>().TaskChanged += t => { if (t.State == TaskState.Queued) changed.Enqueue(t.Id); };
+
+        var w = (await h.CallAsync(token, "delegate_task", T("dev", "W", "write")))["task_id"]!.GetValue<string>();
+        await gate.Started("W"); gate.Release("W");
+        await h.WaitForStateAsync(w, TaskState.Completed);
+
+        // A second writer is running when the review of the finished task is requested: the review is queued, not dependency-blocked.
+        var w2 = (await h.CallAsync(token, "delegate_task", T("dev2", "W2", "write")))["task_id"]!.GetValue<string>();
+        await gate.Started("W2");
+        var rid = (await h.CallAsync(token, "request_review", new JsonObject { ["task_id"] = w, ["reviewer_agent_id"] = "qa" }))["task_id"]!.GetValue<string>();
+        var wait = await TestHost.EventuallyAsync(() => Task.FromResult(h.Scheduler.WaitReason(rid)), x => x != null, what: "wait reason of the review");
+        Assert.Equal(TaskState.Queued, (await h.Tasks.GetTaskAsync(rid))!.State);
+        Assert.Equal("Waiting for writer", wait!.Label);
+        Assert.Contains("\"W2\"", wait.Detail);
+        Assert.Contains(rid, changed); // the UI is told when the reason appears
+
+        // A third writer waits for the running writer too.
+        var w3 = (await h.CallAsync(token, "delegate_task", T("dev", "W3", "write")))["task_id"]!.GetValue<string>();
+        var wait3 = await TestHost.EventuallyAsync(() => Task.FromResult(h.Scheduler.WaitReason(w3)), x => x != null, what: "wait reason of W3");
+        Assert.Equal("Waiting for writer", wait3!.Label);
+        Assert.Contains("\"W2\"", wait3.Detail);
+
+        await h.Scheduler.SetPausedAsync(true);
+        await TestHost.EventuallyAsync(() => Task.FromResult(h.Scheduler.WaitReason(rid)), x => x?.Label == "Scheduler paused", what: "paused reason");
+        await h.Scheduler.SetPausedAsync(false);
+
+        gate.Release("W2"); gate.Release("W3"); gate.Release("Review: W");
+        await h.WaitForStateAsync(rid, TaskState.Completed);
+        await h.WaitForStateAsync(w3, TaskState.Completed);
+        Assert.Null(h.Scheduler.WaitReason(rid));
+        Assert.Null(h.Scheduler.WaitReason(w3));
+    }
+
+    [Fact]
     public async Task Review_waits_for_writer_and_blocks_new_writers_while_running()
     {
         await using var h = await TestHost.StartAsync();
@@ -171,6 +212,9 @@ public class SchedulerTests
         Assert.DoesNotContain("start:B", gate.Log);
         Assert.Equal(0, h.Scheduler.RunningCount);
         // Every cancelled task produced exactly one result/delivery so the coordinator is informed.
+        // The state turns Cancelled before the result is saved, so the last delivery may still be on its way.
+        await TestHost.EventuallyAsync(async () => (await h.Tasks.ListDeliveriesAsync(wf.Id)).Count, n => n >= 3, what: "deliveries of the cancelled tasks");
+        await Task.Delay(100);
         Assert.Equal(3, (await h.Tasks.ListDeliveriesAsync(wf.Id)).Count);
     }
 

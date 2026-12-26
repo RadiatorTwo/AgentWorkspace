@@ -401,7 +401,7 @@
               <ListBox Grid.Row="1" ItemsSource="{Binding Tasks.Items}" SelectedItem="{Binding Tasks.Selected}">
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:TaskItemViewModel">
-                    <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+                    <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto">
                       <Ellipse Classes="dot" Classes.running="{Binding IsRunning}" Classes.done="{Binding IsDone}" Classes.failed="{Binding IsFailed}" Margin="0,0,8,0" />
                       <TextBlock Grid.Column="1" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
                       <TextBlock Grid.Column="2" Text="{Binding StateText}" Classes="small" Classes.warning="{Binding NeedsDecision}" Margin="8,0,0,0" />
@@ -409,6 +409,7 @@
                         <TextBlock Text="{Binding AgentName}" Classes="dim small" />
                         <TextBlock Text="{Binding Meta}" Classes="dim small" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
+                      <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding WaitDetail}" IsVisible="{Binding HasWaitDetail}" Classes="small warning" TextWrapping="Wrap" />
                     </Grid>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
