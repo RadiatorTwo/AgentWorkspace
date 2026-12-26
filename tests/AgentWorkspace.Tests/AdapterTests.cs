@@ -194,6 +194,48 @@ public class ClaudeAdapterTests
         Assert.Equal("msg_2:0", ClaudeEventMapper.Map(J("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_2\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"), state).OfType<MessageCompleted>().Single().MessageId);
     }
 
+    private static string RateLimitLine(string status) => FakeTransport.Fixture("claude_chat.jsonl")
+        .Single(l => l.Contains("\"type\":\"rate_limit_event\""))
+        .Replace("\"rate_limit_info\":{\"status\":\"allowed\"", $"\"rate_limit_info\":{{\"status\":\"{status}\"");
+
+    private static List<AgentEvent> MapLines(params string[] lines)
+    {
+        var state = new ClaudeMapperState();
+        return lines.SelectMany(l => ClaudeEventMapper.Map(JsonDocument.Parse(l).RootElement, state).ToList()).ToList();
+    }
+
+    [Fact]
+    public void Claude_allowed_rate_limit_event_reports_not_reached()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(RateLimitLine("allowed"))));
+        Assert.Equal("five_hour", status.Scope);
+        Assert.False(status.Reached);
+        Assert.Null(status.ResetsAt);
+    }
+
+    [Fact]
+    public void Claude_rejected_rate_limit_event_reports_reached_with_reset_time()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(RateLimitLine("rejected"))));
+        Assert.True(status.Reached);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1798308600), status.ResetsAt);
+    }
+
+    [Fact]
+    public void Claude_result_error_after_rejected_status_is_a_usage_limit()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"API Error\"}");
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Theory]
+    [InlineData("Claude AI usage limit reached|1798308600", true)]
+    [InlineData("You've hit your session limit · resets 3pm", true)]
+    [InlineData("API Error: 429 rate limit exceeded", false)]
+    [InlineData("API Error: 529 Overloaded", false)]
+    public void Claude_classifies_only_usage_limit_texts_as_limit(string msg, bool limit) =>
+        Assert.Equal(limit, ClaudeEventMapper.ClassifyError(msg) == ProviderErrorKind.UsageLimit);
+
     [Fact]
     public async Task Read_outside_the_session_directories_asks_by_default_and_always_allow_covers_the_rest_of_the_session()
     {
