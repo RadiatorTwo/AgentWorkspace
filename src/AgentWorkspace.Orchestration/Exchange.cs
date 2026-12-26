@@ -55,7 +55,7 @@ public static class RolesExchange
             if (!Enum.IsDefined(a.RoleType) || Enum.GetValues<PermissionCategory>().Any(c => !Enum.IsDefined(a.Permissions.Get(c)))) { errors.Add($"Agent '{a.Name}': invalid role type or permission level."); continue; }
             var id = keepIds ? a.Id : Ids.New("agent");
             map[a.Id] = id;
-            agents.Add(a with { Id = id, ProjectId = null, TemplateId = null, MaxConcurrency = Math.Clamp(a.MaxConcurrency, 1, 16), Model = a.Model ?? "", Effort = a.Effort ?? "", Prompt = a.Prompt ?? "", ModelPreference = a.ModelPreference ?? "" });
+            agents.Add(a with { Id = id, ProjectId = null, TemplateId = null, MaxConcurrency = Math.Clamp(a.MaxConcurrency, 1, 16), Model = a.Model ?? "", Effort = a.Effort ?? "", Prompt = a.Prompt ?? "", ModelPreference = a.ModelPreference ?? "", Fallbacks = AgentFallback.Normalize(a.Fallbacks) });
         }
         var teams = new List<TeamDefinition>();
         foreach (var t in doc.Teams ?? [])

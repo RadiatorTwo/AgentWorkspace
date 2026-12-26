@@ -15,6 +15,8 @@ public sealed class ClaudeMapperState
     /// </summary>
     public Dictionary<string, List<string>> OpenTextStreams { get; } = new();
     public bool InterruptRequested { get; set; }
+    /// <summary>The last "rate_limit_event" said the usage limit is reached; a successful result ends that.</summary>
+    public bool UsageLimitRejected { get; set; }
     public string? SessionId { get; set; }
 }
 
@@ -99,6 +101,17 @@ public static class ClaudeEventMapper
                     }
                 break;
 
+            case "rate_limit_event":
+                if (m.TryGetProperty("rate_limit_info", out var limit) && limit.ValueKind == JsonValueKind.Object)
+                {
+                    // Requests are still served while they run on paid extra usage.
+                    var onOverage = limit.TryGetProperty("isUsingOverage", out var uo) && uo.ValueKind == JsonValueKind.True && Str(limit, "overageStatus") is "allowed" or "allowed_warning";
+                    s.UsageLimitRejected = Str(limit, "status") == "rejected" && !onOverage;
+                    DateTimeOffset? resetsAt = s.UsageLimitRejected && Long(limit, "resetsAt") is > 0 and var epoch ? DateTimeOffset.FromUnixTimeSeconds(epoch) : null;
+                    yield return new UsageLimitStatus(Str(limit, "rateLimitType"), s.UsageLimitRejected, resetsAt, limit.GetRawText());
+                }
+                break;
+
             case "result":
                 {
                     if (m.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
@@ -108,14 +121,16 @@ public static class ClaudeEventMapper
                     var isError = m.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
                     var resultText = Str(m, "result");
                     var terminal = Str(m, "terminal_reason");
-                    if (subtype == "success" && !isError)
+                    var succeeded = subtype == "success" && !isError;
+                    if (succeeded) s.UsageLimitRejected = false;
+                    if (succeeded)
                         yield return new TurnCompleted(TurnOutcome.Completed, resultText.Length > 0 ? resultText : s.LastAssistantText, null);
                     else if (s.InterruptRequested || terminal.StartsWith("aborted", StringComparison.Ordinal))
                         yield return new TurnCompleted(TurnOutcome.Interrupted, s.LastAssistantText, "Interrupted.");
                     else
                     {
                         var message = resultText.Length > 0 ? resultText : $"Claude Code reported {subtype}" + (terminal.Length > 0 ? $" ({terminal})" : "");
-                        yield return new ProviderError(ClassifyError(message), message);
+                        yield return new ProviderError(s.UsageLimitRejected ? ProviderErrorKind.UsageLimit : ClassifyError(message), message);
                         yield return new TurnCompleted(TurnOutcome.Failed, s.LastAssistantText, message);
                     }
                     s.InterruptRequested = false;
@@ -129,6 +144,7 @@ public static class ClaudeEventMapper
     public static ProviderErrorKind ClassifyError(string message)
     {
         var m = message.ToLowerInvariant();
+        if (m.Contains("usage limit reached") || (m.Contains("hit your") && m.Contains("limit"))) return ProviderErrorKind.UsageLimit;
         if (m.Contains("/login") || m.Contains("invalid api key") || m.Contains("authentication") || m.Contains("oauth") || m.Contains("not logged in")) return ProviderErrorKind.AuthenticationRequired;
         if (m.Contains("model") && (m.Contains("not found") || m.Contains("does not exist") || m.Contains("not available") || m.Contains("no access") || m.Contains("invalid model"))) return ProviderErrorKind.ModelUnavailable;
         return ProviderErrorKind.Other;

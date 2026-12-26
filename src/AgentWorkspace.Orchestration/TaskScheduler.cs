@@ -23,7 +23,7 @@ public sealed record QueueWait(string Label, string Detail);
 /// </summary>
 public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProjectStore projects, ISessionStore sessions, LiveSessionManager live,
     OrchestrationEvents events, OrchestrationOptions options, GitReader git, INotificationSink notify, ISettingsStore settings, IClock clock,
-    ILogger<TaskScheduler> logger) : IAsyncDisposable
+    IProviderRegistry providers, ProviderLimitTracker limits, ILogger<TaskScheduler> logger, TimeProvider? time = null) : IAsyncDisposable
 {
     private sealed class Running
     {
@@ -34,12 +34,18 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         public string? CancelReason { get; set; }
         public bool UserInterrupt { get; set; }
         public bool TimedOut { get; set; }
+        /// <summary>The user or the time limit has ended this run; it must not be restarted automatically.</summary>
+        public bool StopRequested => CancelReason != null || UserInterrupt || TimedOut;
+        /// <summary>Set under a lock on this entry together with its removal: from then on nobody reads <see cref="CancelReason"/>.</summary>
+        public bool Requeued { get; set; }
         public Task? Completion { get; set; }
     }
 
     private const string PausedKey = "scheduler.paused";
     private readonly ConcurrentDictionary<string, Running> _running = new();
     private readonly ConcurrentDictionary<string, QueueWait> _waits = new();
+    /// <summary>The skipped provider entries last logged per queued task. Used by the dispatch loop only.</summary>
+    private readonly Dictionary<string, string> _loggedSkips = [];
     private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly CancellationTokenSource _stop = new();
     private Task? _loop;
@@ -57,11 +63,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async Task StartAsync()
     {
         Paused = await settings.GetAsync(PausedKey).ConfigureAwait(false) == "1";
+        limits.Changed += OnLimitChanged;
         _loop = Task.Run(LoopAsync);
         Signal();
     }
 
     public void Signal() => _signal.Writer.TryWrite(true);
+
+    /// <summary>Also raised when a block expires; nothing else wakes the tasks that wait for it.</summary>
+    private void OnLimitChanged(string providerId) => Signal();
 
     private async Task LoopAsync()
     {
@@ -89,10 +99,14 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             else if (deps.FirstOrDefault(d => d.State == TaskState.Failed) is { } failed)
                 await FinishWithoutRunAsync(t, TaskState.Failed, "failed", $"dependency {failed.Id} failed").ConfigureAwait(false);
             else if (deps.All(d => d.State == TaskState.Completed))
-                events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed").ConfigureAwait(false));
+            {
+                try { events.RaiseTaskChanged(await store.TransitionAsync(t.Id, TaskState.Queued, "dependencies completed", expectedFrom: [TaskState.WaitingForDependency]).ConfigureAwait(false)); }
+                catch (IllegalTransitionException) { /* cancelled or held since it was listed; leave it as it is */ }
+            }
         }
         var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
         var waits = new Dictionary<string, QueueWait>();
+        foreach (var id in _loggedSkips.Keys.Except(queued.Select(t => t.Id)).ToList()) _loggedSkips.Remove(id);
         try { await DispatchQueuedAsync(queued, waits).ConfigureAwait(false); }
         finally { await PublishWaitsAsync(queued, waits).ConfigureAwait(false); }
     }
@@ -136,8 +150,28 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 await FinishWithoutRunAsync(t, TaskState.Failed, "failed", agent == null ? $"agent {t.AgentId} no longer exists" : "project no longer exists").ConfigureAwait(false);
                 continue;
             }
+            var session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
+            var choice = FallbackSelector.Choose(agent, session, preferSessionProvider: t.ContinuesTaskId != null, providers, limits);
+            LogSkipped(t.Id, agent.Id, string.Join("; ", choice.Skipped.Select(x => $"{x.ProviderId}: {x.Problem}")));
+            if (choice.Entry is not { } chosen)
+            {
+                if (choice.Blocked.Count > 0)
+                {
+                    var now = clock.UtcNow;
+                    waits[t.Id] = new QueueWait(agent.Fallbacks.Count == 0 ? "Provider at usage limit" : "All providers at usage limit",
+                        string.Join(", ", choice.Blocked.Select(b => $"{b.ProviderId} until {FallbackSelector.FormatUntil(b.Until, now)}")));
+                }
+                else
+                {
+                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: no usable provider", choice.PrimaryProblem!, agent.ProviderId);
+                    await FinishWithoutRunAsync(t, TaskState.Failed, "failed", choice.PrimaryProblem!).ConfigureAwait(false);
+                }
+                continue;
+            }
+            // From here on the agent is the one that runs: its provider, model and effort are those of the chosen entry.
+            agent = agent with { ProviderId = chosen.ProviderId, Model = chosen.Model, Effort = chosen.Effort };
             var active = _running.Values.ToList();
-            if (active.Count(r => r.ProviderId == agent.ProviderId) >= options.PerProviderConcurrency)
+            if (active.Count(r => string.Equals(r.ProviderId, agent.ProviderId, StringComparison.OrdinalIgnoreCase)) >= options.PerProviderConcurrency)
             {
                 waits[t.Id] = new QueueWait("Waiting for free slot", $"Provider {agent.ProviderId} already runs {options.PerProviderConcurrency} task(s), its limit.");
                 continue;
@@ -168,8 +202,17 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 if (t.Intent == AccessIntent.Write) blockedWriters.Add((roots, t));
                 continue;
             }
-            await DispatchAsync(t, agent, project, roots).ConfigureAwait(false);
+            await DispatchAsync(t, agent, choice.ReusesSession ? session : null, project, roots).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>A dispatch pass runs often, so the skipped entries of a task are logged only when they change.</summary>
+    private void LogSkipped(string taskId, string agentId, string skipped)
+    {
+        if (skipped.Length == 0) { _loggedSkips.Remove(taskId); return; }
+        if (_loggedSkips.GetValueOrDefault(taskId) == skipped) return;
+        _loggedSkips[taskId] = skipped;
+        logger.LogWarning("Task {Task}: skipped providers of agent {Agent}: {Skipped}", taskId, agentId, skipped);
     }
 
     private static bool RootsOverlap(IReadOnlyList<string> a, IReadOnlyList<string> b) => a.Any(x => b.Any(y => PathCanonicalizer.Overlaps(x, y)));
@@ -193,14 +236,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         return !fa.Any(x => fb.Any(y => PathCanonicalizer.Overlaps(x, y)));
     }
 
-    private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, Project project, IReadOnlyList<string> roots)
+    /// <param name="agent">The agent with provider, model and effort of the chosen entry.</param>
+    /// <param name="session">The session to continue, or null to start a new one, which then replaces the task's worker session.</param>
+    private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, AgentSessionRecord? session, Project project, IReadOnlyList<string> roots)
     {
         var entry = new Running { Task = t, ProviderId = agent.ProviderId, Roots = roots };
         if (!_running.TryAdd(t.Id, entry)) return;
         try
         {
             var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false) ?? throw new InvalidOperationException("workflow missing");
-            AgentSessionRecord? session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
             if (session == null)
             {
                 var now = clock.UtcNow;
@@ -212,12 +256,15 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 await sessions.UpsertSessionAsync(session).ConfigureAwait(false);
                 events.RaiseSessionChanged(session);
             }
+            var cut = (await store.ListAttemptsAsync(t.Id).ConfigureAwait(false)).LastOrDefault() is { LimitCut: true } last ? last : null;
+            var cutProvider = cut?.LocalSessionId is { } cutSession ? (await sessions.GetSessionAsync(cutSession).ConfigureAwait(false))?.ProviderId : null;
             // The Running transition and the attempt are persisted BEFORE any provider process is started.
             var running = await store.TransitionAsync(t.Id, TaskState.Running, null, x => x with { WorkerSessionId = session.Id }).ConfigureAwait(false);
             var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
             running = running with { AttemptCount = attempt.Number };
             events.RaiseTaskChanged(running);
-            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf));
+            if (cut != null) notify.Notify(NotificationSeverity.Warning, "Task restarted after usage limit", $"{t.Title}: {cutProvider ?? "unknown"} → {agent.ProviderId}", agent.ProviderId);
+            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null));
         }
         catch (Exception ex)
         {
@@ -227,10 +274,12 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         }
     }
 
-    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf)
+    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut)
     {
+        var timeoutReason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted";
         var observed = new HashSet<string>(PathCanonicalizer.Comparer);
         var finalState = TaskState.Failed; string status = "failed"; string? reason = null; string finalText = ""; string? providerSessionId = null;
+        bool limitError = false, limitCut = false;
         var before = new Dictionary<string, Dictionary<string, string>>();
         try
         {
@@ -245,26 +294,39 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var prereqs = new List<(TaskRecord, TaskResult?)>();
             foreach (var d in t.DependsOn)
                 if (await store.GetTaskAsync(d).ConfigureAwait(false) is { } dt) prereqs.Add((dt, await store.GetLatestResultAsync(d).ConfigureAwait(false)));
-            var prompt = Prompts.WorkerTask(t, prereqs);
+            // Only the source task's own session surely knows what a follow-up refers to. Any other gets it as text, on a retry again: a provider
+            // session ID does not prove that an earlier prompt was received.
+            (TaskRecord, TaskResult?)? continues = null;
+            if (t.ContinuesTaskId != null && await store.GetTaskAsync(t.ContinuesTaskId).ConfigureAwait(false) is { } source && source.WorkerSessionId != session.Id)
+                continues = (source, await store.GetLatestResultAsync(source.Id).ConfigureAwait(false));
+            var prompt = Prompts.WorkerTask(t, prereqs, afterLimitCut, continues);
             await live.AppendAsync(session.Id, MessageRole.Orchestrator, "message", prompt).ConfigureAwait(false);
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)), time ?? TimeProvider.System);
             using var reg = timeout.Token.Register(() => { entry.TimedOut = true; entry.Cts.Cancel(); });
             var done = await live.RunTurnAsync(session.Id, prompt, t.Id, entry.Cts.Token, e =>
             {
                 if (e is FileOperationObserved f) lock (observed) observed.Add(f.Path);
                 if (e is SessionStarted s) providerSessionId = s.ProviderSessionId;
+                if (e is ProviderError { Kind: ProviderErrorKind.UsageLimit }) limitError = true;
             }).ConfigureAwait(false);
             finalText = done.FinalText;
             providerSessionId = live.ProviderSessionIdOf(session.Id) ?? providerSessionId;
+            limitCut = limitError && done.Outcome == TurnOutcome.Failed;
             switch (done.Outcome)
             {
                 case TurnOutcome.Completed: finalState = TaskState.Completed; status = "completed"; break;
-                case TurnOutcome.Interrupted when entry.TimedOut: finalState = TaskState.Failed; status = "failed"; reason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted"; break;
+                case TurnOutcome.Interrupted when entry.TimedOut: finalState = TaskState.Failed; status = "failed"; reason = timeoutReason; break;
                 case TurnOutcome.Interrupted when entry.CancelReason != null: finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; break;
                 case TurnOutcome.Interrupted: finalState = TaskState.Interrupted; status = "interrupted"; reason = entry.UserInterrupt ? "interrupted by the user" : done.Error ?? "interrupted"; break;
                 default: finalState = TaskState.Failed; status = "failed"; reason = done.Error ?? "provider turn failed"; break;
             }
+        }
+        catch (ProviderException ex) when (ex.Kind == ProviderErrorKind.UsageLimit)
+        {
+            // No notification: the limit tracker sends its own.
+            reason = ex.Message;
+            limitCut = true;
         }
         catch (ProviderException ex)
         {
@@ -292,6 +354,25 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                     if (before.TryGetValue(root, out var b))
                         foreach (var rel in GitReader.DiffSnapshots(b, after)) observed.Add(Path.GetFullPath(Path.Combine(root, rel)));
                 }
+            if (limitCut)
+            {
+                if (!entry.StopRequested && t.LimitRestarts < options.MaxUsageLimitRestarts
+                    && await TryRequeueAfterLimitCutAsync(entry, t, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false))
+                    return;
+                // A stop that was asked for, or the time limit, wins over the usage limit.
+                if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
+                else if (entry.UserInterrupt) { finalState = TaskState.Interrupted; status = "interrupted"; reason = "interrupted by the user"; }
+                else if (entry.TimedOut) reason = timeoutReason;
+                else
+                {
+                    reason = $"usage limit reached on {agent.ProviderId}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
+                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.UsageLimit}", reason, agent.ProviderId);
+                }
+            }
+            // The provider's limit error raised no notification because the task might have been restarted. Providers report a turn that was asked to
+            // stop as interrupted, so this does not depend on limitCut.
+            if (limitError && reason == timeoutReason) notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
+            observed.UnionWith(await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false));
             var (summary, evidence, files, verification, limitations) = ResultParser.Parse(finalText);
             if (status != "completed" && reason != null) summary = summary.Length > 0 ? $"{reason}\n\n{summary}" : reason;
             var result = new TaskResult
@@ -321,6 +402,48 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         finally { entry.Cts.Dispose(); Signal(); }
     }
 
+    /// <summary>
+    /// Closes an attempt that a usage limit ended and puts its task back in the queue. The task is not finished: no result, no delivery, no
+    /// <see cref="TaskFinished"/>. The caller signals the scheduler afterwards.
+    /// </summary>
+    /// <returns>False if a stop was requested meanwhile. The task is then unchanged and the caller finishes it, overwriting the attempt.</returns>
+    private async Task<bool> TryRequeueAfterLimitCutAsync(Running entry, TaskRecord t, TaskAttempt attempt)
+    {
+        // Even if worker sessions are kept after a task: the cut-off conversation is never resumed. Ending the process can take seconds, so this
+        // comes before the decision below; a failure must not keep the task from being restarted.
+        try { await live.CloseAsync(attempt.LocalSessionId!).ConfigureAwait(false); }
+        catch (Exception ex) { logger.LogWarning(ex, "Error while closing the cut-off session of task {Task}", t.Id); }
+        var now = clock.UtcNow;
+        var resets = limits.BlockedUntil(entry.ProviderId) is { } until ? $" (resets {FallbackSelector.FormatUntil(until, now)})" : "";
+        await store.UpdateAttemptAsync(attempt with { State = AttemptState.Failed, LimitCut = true, Error = $"usage limit reached on {entry.ProviderId}{resets}", FinishedAt = now }).ConfigureAwait(false);
+        // The last point at which a stop prevents the restart. A later cancel is still carried out below; a later interrupt finds the task queued, where it has no effect.
+        lock (entry) { if (entry.StopRequested) return false; }
+        TaskRecord? queued = null;
+        try
+        {
+            queued = await store.TransitionAsync(t.Id, TaskState.Queued, $"restarted after usage limit on {entry.ProviderId}",
+                x => x with { WorkerSessionId = null, LimitRestarts = x.LimitRestarts + 1 }, TaskStateMachine.ActiveStates).ConfigureAwait(false);
+            events.RaiseTaskChanged(queued); // before the entry is removed, so the event of the next dispatch cannot overtake it
+        }
+        catch (IllegalTransitionException) { /* the task is no longer active; leave it as it is */ }
+        string? cancelReason;
+        lock (entry)
+        {
+            cancelReason = entry.CancelReason;
+            if (cancelReason == null) { entry.Requeued = true; _running.TryRemove(t.Id, out _); }
+        }
+        if (cancelReason == null) return true;
+        // Cancelled while it was being requeued. The entry is still there, so the scheduler has not touched the task.
+        if (queued != null) await CancelDependentsAsync(await FinishWithoutRunAsync(queued, TaskState.Cancelled, "cancelled", cancelReason).ConfigureAwait(false)).ConfigureAwait(false);
+        _running.TryRemove(t.Id, out _);
+        return true;
+    }
+
+    /// <summary>Files changed by attempts that a usage limit cut off; those attempts have no result of their own.</summary>
+    private async Task<IReadOnlyList<string>> FilesOfCutAttemptsAsync(string taskId) =>
+        (await store.ListAttemptsAsync(taskId).ConfigureAwait(false)).Where(a => a.LimitCut).SelectMany(a => a.ObservedChangedFiles)
+            .Distinct(PathCanonicalizer.Comparer).Order(StringComparer.Ordinal).ToList();
+
     private void RaiseFinished(TaskRecord t)
     {
         try { TaskFinished?.Invoke(t); } catch (Exception ex) { logger.LogError(ex, "TaskFinished handler failed"); }
@@ -333,7 +456,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     {
         if (t.State != TaskState.Created) return t;
         var to = t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued;
-        var n = await store.TransitionAsync(t.Id, to).ConfigureAwait(false);
+        var n = await store.TransitionAsync(t.Id, to, expectedFrom: [t.State]).ConfigureAwait(false);
         events.RaiseTaskChanged(n);
         Signal();
         return n;
@@ -348,16 +471,25 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
 
     private async Task<TaskRecord> CancelCoreAsync(TaskRecord t, string reason)
     {
-        if (_running.TryGetValue(t.Id, out var r))
+        // The task can be dispatched or requeued at any time meanwhile. Whenever that shows, look again.
+        while (true)
         {
-            // Graceful: the session interrupts the provider turn; the pump terminates only the owned process if that fails.
-            r.CancelReason = reason;
-            try { r.Cts.Cancel(); } catch (ObjectDisposedException) { }
-            return t;
+            t = await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t;
+            if (_running.TryGetValue(t.Id, out var r))
+            {
+                lock (r) { if (r.Requeued) continue; r.CancelReason = reason; }
+                // Graceful: the session interrupts the provider turn; the pump terminates only the owned process if that fails.
+                try { r.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                return t;
+            }
+            if (t.IsTerminal) return t;
+            // Only from the state read above: a task dispatched since then has a worker that must be stopped. An active task without
+            // an entry has lost its runner (its end could not be saved) and is cancelled here as well.
+            var n = await FinishWithoutRunAsync(t, TaskState.Cancelled, "cancelled", reason, [t.State]).ConfigureAwait(false);
+            if (n.State != TaskState.Cancelled) continue;
+            await CancelDependentsAsync(n).ConfigureAwait(false);
+            return n;
         }
-        var cancelled = await FinishWithoutRunAsync(t, TaskState.Cancelled, "cancelled", reason).ConfigureAwait(false);
-        await CancelDependentsAsync(cancelled).ConfigureAwait(false);
-        return cancelled;
     }
 
     private async Task CancelDependentsAsync(TaskRecord t)
@@ -367,14 +499,19 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     }
 
     /// <summary>Moves a task that never started (or is not running) to a terminal state and records a result so the coordinator is informed.</summary>
-    private async Task<TaskRecord> FinishWithoutRunAsync(TaskRecord t, TaskState state, string status, string reason)
+    /// <returns>The task as it is now; in another state than <paramref name="state"/> if the transition was refused.</returns>
+    private async Task<TaskRecord> FinishWithoutRunAsync(TaskRecord t, TaskState state, string status, string reason, IReadOnlyCollection<TaskState>? expectedFrom = null)
     {
         TaskRecord n;
-        try { n = await store.TransitionAsync(t.Id, state, reason).ConfigureAwait(false); }
+        try { n = await store.TransitionAsync(t.Id, state, reason, expectedFrom: expectedFrom).ConfigureAwait(false); }
         catch (IllegalTransitionException) { return await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t; }
         var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = reason, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
-        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, Limitations = "The task did not run.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+        await store.SaveResultAsync(new TaskResult
+        {
+            TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false),
+            Limitations = n.LimitRestarts > 0 ? "This attempt did not run; an earlier one was cut off by a usage limit." : "The task did not run.", CreatedAt = clock.UtcNow,
+        }, t.WorkflowId).ConfigureAwait(false);
         n = n with { AttemptCount = attempt.Number };
         events.RaiseTaskChanged(n);
         RaiseFinished(n);
@@ -385,11 +522,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     /// <summary>User-requested interrupt of a running task: the task becomes Interrupted and needs an explicit decision.</summary>
     public Task InterruptAsync(string taskId)
     {
-        if (_running.TryGetValue(taskId, out var r)) { r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
+        if (_running.TryGetValue(taskId, out var r)) { lock (r) r.UserInterrupt = true; try { r.Cts.Cancel(); } catch (ObjectDisposedException) { } }
         return Task.CompletedTask;
     }
 
-    /// <summary>Explicit retry. Never automatic. <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
+    /// <summary>Explicit retry. Never automatic; the one exception is the restart after a usage limit, which does not come through here (<see cref="TryRequeueAfterLimitCutAsync"/>). <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
     public async Task<TaskRecord> RetryAsync(string taskId, string? additionalInstructions, bool userDecision)
     {
         var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
@@ -398,11 +535,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         if (t.State == TaskState.Interrupted && t.Intent == AccessIntent.Write && !userDecision)
             throw new ToolException("recovery_decision_required", "This write task was interrupted and may have partially applied changes. The user must inspect the changes and decide (retry, mark failed, mark completed or cancel) in the task monitor. Use request_user_input to ask.");
         var wf = await store.GetWorkflowAsync(t.WorkflowId).ConfigureAwait(false);
-        if (!userDecision && wf != null && t.AttemptCount >= wf.Budget.MaxAttemptsPerTask)
-            throw new ToolException("attempt_budget_exceeded", $"Task {t.Id} already used {t.AttemptCount} of {wf.Budget.MaxAttemptsPerTask} attempts. This is a repeated failure cycle. Change the approach, or ask the user (request_user_input) to deliberately allow more attempts.");
+        if (!userDecision && wf != null && t.CountedAttempts >= wf.Budget.MaxAttemptsPerTask)
+            throw new ToolException("attempt_budget_exceeded", $"Task {t.Id} already used {t.CountedAttempts} of {wf.Budget.MaxAttemptsPerTask} attempts. This is a repeated failure cycle. Change the approach, or ask the user (request_user_input) to deliberately allow more attempts.");
         var to = t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued;
         var n = await store.TransitionAsync(t.Id, to, userDecision ? "retry requested by user" : "retry requested by coordinator",
-            x => string.IsNullOrWhiteSpace(additionalInstructions) ? x : x with { Instructions = x.Instructions + "\n\n## Additional instructions for this retry\n" + additionalInstructions.Trim() }).ConfigureAwait(false);
+            x => string.IsNullOrWhiteSpace(additionalInstructions) ? x : x with { Instructions = x.Instructions + "\n\n## Additional instructions for this retry\n" + additionalInstructions.Trim() }, [t.State]).ConfigureAwait(false);
         events.RaiseTaskChanged(n);
         Signal();
         return n;
@@ -423,7 +560,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         var n = await store.TransitionAsync(t.Id, state, note).ConfigureAwait(false);
         var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Completed ? AttemptState.Completed : state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = note, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
-        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = state.ToString().ToLowerInvariant(), Summary = "User recovery decision: " + note, Limitations = "No worker output for this decision; verify the workspace state independently.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+        await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = attempt.Id, Status = state.ToString().ToLowerInvariant(), Summary = "User recovery decision: " + note, ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false), Limitations = "No worker output for this decision; verify the workspace state independently.", CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
         events.RaiseTaskChanged(n);
         if (state == TaskState.Cancelled) await CancelDependentsAsync(n).ConfigureAwait(false);
         RaiseFinished(n);
@@ -440,7 +577,9 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async Task<TaskRecord> ReleaseAsync(string taskId)
     {
         var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");
-        var n = await store.TransitionAsync(taskId, t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued, "released by the user").ConfigureAwait(false);
+        // Other states can be requeued too, but only by the scheduler itself: from here a running task would be dispatched twice.
+        if (t.State != TaskState.Paused) throw new ToolException("invalid_state", $"Only paused tasks can be released; this task is {t.State}.");
+        var n = await store.TransitionAsync(taskId, t.DependsOn.Count > 0 ? TaskState.WaitingForDependency : TaskState.Queued, "released by the user", expectedFrom: [t.State]).ConfigureAwait(false);
         events.RaiseTaskChanged(n); Signal(); return n;
     }
 
@@ -476,7 +615,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var n = await store.TransitionAsync(t.Id, TaskState.Interrupted, reason).ConfigureAwait(false);
             var last = (await store.ListAttemptsAsync(t.Id).ConfigureAwait(false)).LastOrDefault();
             if (last != null)
-                await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = last.Id, Status = "interrupted", Summary = reason, Limitations = "No worker report exists for this attempt.", ProviderSessionId = last.ProviderSessionId, CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
+                await store.SaveResultAsync(new TaskResult { TaskId = t.Id, AttemptId = last.Id, Status = "interrupted", Summary = reason, Limitations = "No worker report exists for this attempt.", ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false), ProviderSessionId = last.ProviderSessionId, CreatedAt = clock.UtcNow }, t.WorkflowId).ConfigureAwait(false);
             events.RaiseTaskChanged(n);
             count++;
         }
@@ -490,6 +629,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        limits.Changed -= OnLimitChanged;
         _stop.Cancel();
         _signal.Writer.TryComplete();
         if (_loop != null) try { await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch (Exception) { }

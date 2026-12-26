@@ -4,6 +4,7 @@ using AgentWorkspace.Core.Domain;
 using AgentWorkspace.Core.Permissions;
 using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Core.Tasks;
+using AgentWorkspace.Mcp;
 using AgentWorkspace.Orchestration;
 using AgentWorkspace.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
@@ -13,7 +14,7 @@ namespace AgentWorkspace.Tests;
 /// <summary>Deterministic scheduler tests with MOCK providers, real SQLite and the real loopback MCP server.</summary>
 public class SchedulerTests
 {
-    private static JsonObject T(string agent, string title, string intent = "read", params string[] deps)
+    internal static JsonObject T(string agent, string title, string intent = "read", params string[] deps)
     {
         var o = new JsonObject { ["agent_id"] = agent, ["title"] = title, ["instructions"] = "do " + title, ["intent"] = intent };
         if (deps.Length > 0) o["depends_on"] = new JsonArray(deps.Select(d => (JsonNode)d).ToArray());
@@ -21,7 +22,7 @@ public class SchedulerTests
     }
 
     /// <summary>Worker handler that records start/end order and blocks until released.</summary>
-    private sealed class Gate
+    internal sealed class Gate
     {
         public ConcurrentQueue<string> Log { get; } = new();
         public ConcurrentDictionary<string, TaskCompletionSource> Releases { get; } = new();
@@ -278,5 +279,26 @@ public class SchedulerTests
         await h.Scheduler.SetPausedAsync(false);
         await gate.Started("B"); gate.Release("B");
         await h.WaitForStateAsync(b, TaskState.Completed);
+    }
+
+    [Fact]
+    public async Task Only_a_held_task_can_be_released()
+    {
+        await using var h = await TestHost.StartAsync();
+        var gate = new Gate(); h.Worker.Handler = gate.Handler;
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var a = (await h.CallAsync(token, "delegate_task", T("dev", "A")))["task_id"]!.GetValue<string>();
+        await gate.Started("A");
+        // A stale UI may still offer "Release" for a task that runs by now: requeueing it would dispatch it a second time.
+        var ex = await Assert.ThrowsAsync<ToolException>(() => h.Scheduler.ReleaseAsync(a));
+        Assert.Equal("invalid_state", ex.Code);
+        Assert.Equal(TaskState.Running, (await h.Tasks.GetTaskAsync(a))!.State);
+        gate.Release("A");
+        await h.WaitForStateAsync(a, TaskState.Completed);
+
+        await h.Scheduler.SetPausedAsync(true);
+        var b = (await h.CallAsync(token, "delegate_task", T("dev", "B")))["task_id"]!.GetValue<string>();
+        await h.Scheduler.HoldAsync(b);
+        Assert.Equal(TaskState.Queued, (await h.Scheduler.ReleaseAsync(b)).State);
     }
 }

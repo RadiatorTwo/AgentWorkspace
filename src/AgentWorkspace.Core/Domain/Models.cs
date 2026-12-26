@@ -2,6 +2,15 @@ namespace AgentWorkspace.Core.Domain;
 
 public enum AgentRoleType { Coordinator, Worker, Reviewer, Assistant }
 
+/// <summary>One entry of an agent's fallback chain. Empty model or effort = provider default.</summary>
+public sealed record AgentFallback(string ProviderId, string Model = "", string Effort = "")
+{
+    /// <summary>A usable chain from deserialized, untrusted data: entries without a provider are dropped, a missing model or effort becomes "".</summary>
+    public static IReadOnlyList<AgentFallback> Normalize(IEnumerable<AgentFallback?>? entries) =>
+        (entries ?? []).OfType<AgentFallback>().Where(f => !string.IsNullOrWhiteSpace(f.ProviderId))
+            .Select(f => f with { Model = f.Model ?? "", Effort = f.Effort ?? "" }).ToList();
+}
+
 /// <summary>A configured agent role. Global templates have ProjectId == null; project overrides set it.</summary>
 public sealed record AgentDefinition
 {
@@ -20,6 +29,8 @@ public sealed record AgentDefinition
     public int MaxConcurrency { get; init; } = 1;
     public string? ProjectId { get; init; }
     public string? TemplateId { get; init; }
+    /// <summary>Tried in this order when the provider above hits a usage limit.</summary>
+    public IReadOnlyList<AgentFallback> Fallbacks { get; init; } = [];
 }
 
 public sealed record TeamDefinition

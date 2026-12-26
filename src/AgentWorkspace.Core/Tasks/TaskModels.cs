@@ -66,6 +66,10 @@ public sealed record TaskRecord
     public string? WorkerSessionId { get; init; }
     public string? StateReason { get; init; }
     public int AttemptCount { get; init; }
+    /// <summary>Attempts cut short by a usage limit and restarted; they do not count against the attempt budget.</summary>
+    public int LimitRestarts { get; init; }
+    public string? ContinuesTaskId { get; init; }
+    public int CountedAttempts => AttemptCount - LimitRestarts;
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }
     public DateTimeOffset? StartedAt { get; init; }
@@ -87,6 +91,10 @@ public sealed record TaskAttempt
     public int? ProcessId { get; init; }
     public DateTimeOffset? ProcessStartTime { get; init; }
     public string? Error { get; init; }
+    /// <summary>The attempt was ended by a provider usage limit.</summary>
+    public bool LimitCut { get; init; }
+    /// <summary>Files observed changed during this attempt.</summary>
+    public IReadOnlyList<string> ObservedChangedFiles { get; init; } = [];
     public DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset? FinishedAt { get; init; }
 }

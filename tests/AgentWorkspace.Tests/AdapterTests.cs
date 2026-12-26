@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Permissions;
@@ -193,6 +194,81 @@ public class ClaudeAdapterTests
         // Without streaming the completed message still gets an id of its own.
         Assert.Equal("msg_2:0", ClaudeEventMapper.Map(J("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_2\",\"content\":[{\"type\":\"text\",\"text\":\"x\"}]}}"), state).OfType<MessageCompleted>().Single().MessageId);
     }
+
+    private static string RateLimitLine(string status) => FakeTransport.Fixture("claude_chat.jsonl")
+        .Single(l => l.Contains("\"type\":\"rate_limit_event\""))
+        .Replace("\"rate_limit_info\":{\"status\":\"allowed\"", $"\"rate_limit_info\":{{\"status\":\"{status}\"");
+
+    private static List<AgentEvent> MapLines(params string[] lines)
+    {
+        var state = new ClaudeMapperState();
+        return lines.SelectMany(l => ClaudeEventMapper.Map(JsonDocument.Parse(l).RootElement, state).ToList()).ToList();
+    }
+
+    [Fact]
+    public void Claude_allowed_rate_limit_event_reports_not_reached()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(RateLimitLine("allowed"))));
+        Assert.Equal("five_hour", status.Scope);
+        Assert.False(status.Reached);
+        Assert.Null(status.ResetsAt);
+    }
+
+    [Fact]
+    public void Claude_rejected_rate_limit_event_reports_reached_with_reset_time()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(RateLimitLine("rejected"))));
+        Assert.True(status.Reached);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1798308600), status.ResetsAt);
+    }
+
+    [Fact]
+    public void Claude_result_error_after_rejected_status_is_a_usage_limit()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"API Error\"}");
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Theory]
+    [InlineData("allowed", true, false)]
+    [InlineData("allowed_warning", true, false)]
+    [InlineData("rejected", true, true)]
+    [InlineData("allowed", false, true)]
+    public void Claude_rejected_status_counts_only_without_usable_overage(string overageStatus, bool usingOverage, bool reached)
+    {
+        var line = RateLimitLine("rejected")
+            .Replace("\"overageStatus\":\"rejected\"", $"\"overageStatus\":\"{overageStatus}\"")
+            .Replace("\"isUsingOverage\":false", $"\"isUsingOverage\":{(usingOverage ? "true" : "false")}");
+        var ev = MapLines(line, ErrorResult("API Error"));
+        var status = Assert.Single(ev.OfType<UsageLimitStatus>());
+        Assert.Equal(reached, status.Reached);
+        Assert.Equal(reached, status.ResetsAt != null);
+        Assert.Equal(reached ? ProviderErrorKind.UsageLimit : ProviderErrorKind.Other, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    private static string ErrorResult(string text) => $"{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"{text}\"}}";
+
+    [Fact]
+    public void Claude_successful_result_clears_the_rejected_status()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}", ErrorResult("Please run /login"));
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Fact]
+    public void Claude_allowed_status_clears_the_rejected_status()
+    {
+        var ev = MapLines(RateLimitLine("rejected"), RateLimitLine("allowed"), ErrorResult("API Error"));
+        Assert.Equal(ProviderErrorKind.Other, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Theory]
+    [InlineData("Claude AI usage limit reached|1798308600", true)]
+    [InlineData("You've hit your session limit · resets 3pm", true)]
+    [InlineData("API Error: 429 rate limit exceeded", false)]
+    [InlineData("API Error: 529 Overloaded", false)]
+    public void Claude_classifies_only_usage_limit_texts_as_limit(string msg, bool limit) =>
+        Assert.Equal(limit, ClaudeEventMapper.ClassifyError(msg) == ProviderErrorKind.UsageLimit);
 
     [Fact]
     public async Task Read_outside_the_session_directories_asks_by_default_and_always_allow_covers_the_rest_of_the_session()
@@ -406,6 +482,165 @@ public class CodexAdapterTests
         var o = Opts(PermissionPolicy.Coordinator) with { OrchestratorMcp = new McpServerRef("orchestrator", "http://127.0.0.1:1/mcp", "tokentokentoken") };
         var ex = Assert.ThrowsAsync<ProviderException>(() => provider.StartSessionAsync(o, default)).Result;
         Assert.Equal(ProviderErrorKind.Unsupported, ex.Kind);
+    }
+
+    private const string LimitText = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 10:34 PM.";
+
+    private static List<AgentEvent> MapLines(IEnumerable<string> lines)
+    {
+        var state = new CodexMapperState();
+        return lines.SelectMany(l =>
+        {
+            var n = JsonDocument.Parse(l).RootElement;
+            return CodexEventMapper.Map(n.GetProperty("method").GetString()!, n.GetProperty("params"), state).ToList();
+        }).ToList();
+    }
+
+    [Fact]
+    public void Codex_exhausted_window_is_reported_with_its_reset_time()
+    {
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines(Notifications("codex_usage_limit.jsonl").Take(1))));
+        Assert.Equal("codex", status.Scope);
+        Assert.True(status.Reached);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1798320846), status.ResetsAt);
+    }
+
+    [Theory]
+    [InlineData("\"hasCredits\":true", "\"unlimited\":false")]
+    [InlineData("\"hasCredits\":false", "\"unlimited\":true")]
+    public void Codex_exhausted_window_with_credits_is_not_reached(string hasCredits, string unlimited)
+    {
+        var retryAt = DateTime.Now.AddHours(1).ToString("h:mm tt", CultureInfo.InvariantCulture);
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Select(l => l
+            .Replace("\"hasCredits\":false", hasCredits).Replace("\"unlimited\":false", unlimited).Replace("10:34 PM", retryAt)).ToArray());
+        var statuses = ev.OfType<UsageLimitStatus>().ToList();
+        Assert.Equal((false, null), (statuses[0].Reached, statuses[0].ResetsAt));
+        // A later real limit error still counts, with the time from its message.
+        Assert.Equal(("", true), (statuses[1].Scope, statuses[1].Reached));
+        Assert.NotNull(statuses[1].ResetsAt);
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+    }
+
+    [Fact]
+    public void Codex_exhausted_window_without_credits_field_is_reached()
+    {
+        var line = JsonNode.Parse(Notifications("codex_usage_limit.jsonl")[0])!;
+        Assert.True(line["params"]!["rateLimits"]!.AsObject().Remove("credits"));
+        Assert.True(Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines([line.ToJsonString()]))).Reached);
+    }
+
+    /// <summary>A server that answers one method with an RPC error.</summary>
+    private static FakeTransport ServerFailing(string failing, string message)
+    {
+        var t = Server();
+        var answer = t.OnWrite!;
+        t.OnWrite = (line, tr) =>
+        {
+            var m = JsonNode.Parse(line)!;
+            if (m["method"]?.GetValue<string>() != failing) { answer(line, tr); return; }
+            tr.Out(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = m["id"]!.GetValue<long>(), error = new { code = -32000, message } }));
+        };
+        return t;
+    }
+
+    private static string LimitMessage => Notifications("codex_usage_limit.jsonl")
+        .Select(l => JsonNode.Parse(l)!["params"]!["error"]?["message"]?.GetValue<string>()).First(m => m != null)!;
+
+    [Theory]
+    [InlineData(true, ProviderErrorKind.UsageLimit)]
+    [InlineData(false, ProviderErrorKind.Protocol)]
+    public async Task Codex_rpc_error_is_a_usage_limit_only_with_the_limit_message(bool limit, ProviderErrorKind kind)
+    {
+        var message = limit ? LimitMessage : "internal error";
+        await using var rpc = new CodexRpc(ServerFailing("turn/start", message));
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => rpc.RequestAsync("turn/start", new JsonObject(), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        Assert.Equal(kind, ex.Kind);
+
+        await using var s = await CodexSession.CreateAsync(new CodexRpc(ServerFailing("turn/start", message)), Opts(), new SecretRedactor(), disableUserMcpServers: false, default);
+        Assert.Equal(kind, Assert.Single((await RunAsync(s)).OfType<ProviderError>()).Kind);
+
+        var start = await Assert.ThrowsAsync<ProviderException>(() => CodexSession.CreateAsync(new CodexRpc(ServerFailing("thread/start", message)), Opts(), new SecretRedactor(), disableUserMcpServers: false, default));
+        Assert.Equal(kind, start.Kind);
+    }
+
+    [Fact]
+    public void Codex_bucket_without_windows_reports_nothing() =>
+        Assert.Empty(MapLines(Notifications("codex_usage_limit.jsonl").Skip(1).Take(1)).OfType<UsageLimitStatus>());
+
+    [Fact]
+    public void Codex_window_below_100_percent_reports_not_reached()
+    {
+        var line = Notifications("codex_chat.jsonl").Single(l => l.Contains("account/rateLimits/updated"));
+        var status = Assert.IsType<UsageLimitStatus>(Assert.Single(MapLines([line])));
+        Assert.Equal("codex", status.Scope);
+        Assert.False(status.Reached);
+        Assert.Null(status.ResetsAt);
+    }
+
+    [Fact]
+    public void Codex_usage_limit_error_is_classified_and_fails_the_turn()
+    {
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl"));
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        Assert.Equal("codex", Assert.Single(ev.OfType<UsageLimitStatus>()).Scope);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Theory]
+    [InlineData(2)] // error notification followed by the failed turn
+    [InlineData(3)] // failed turn without a preceding error notification
+    public void Codex_usage_limit_error_without_window_data_reports_status_from_text(int skip)
+    {
+        // The mapper reads the real clock; a retry time that has just passed would give no reset time.
+        var retryAt = DateTime.Now.AddHours(1).ToString("h:mm tt", CultureInfo.InvariantCulture);
+        var ev = MapLines(Notifications("codex_usage_limit.jsonl").Skip(skip).Select(l => l.Replace("10:34 PM", retryAt)));
+        var status = Assert.IsType<UsageLimitStatus>(ev[0]);
+        Assert.Equal("", status.Scope);
+        Assert.True(status.Reached);
+        Assert.NotNull(status.ResetsAt);
+        Assert.Equal(ProviderErrorKind.UsageLimit, Assert.IsType<ProviderError>(ev[1]).Kind);
+        Assert.Single(ev.OfType<UsageLimitStatus>());
+    }
+
+    [Theory]
+    [InlineData("Rate limit reached, retrying", false)]
+    [InlineData("The model is overloaded", false)]
+    [InlineData("You've hit your usage limit. Try again at 9:05 AM.", true)]
+    public void Codex_only_the_usage_limit_text_classifies_as_limit(string msg, bool limit) =>
+        Assert.Equal(limit, CodexEventMapper.ClassifyError("", msg) == ProviderErrorKind.UsageLimit);
+
+    [Fact]
+    public void Codex_error_info_alone_classifies_as_usage_limit() =>
+        Assert.Equal(ProviderErrorKind.UsageLimit, CodexEventMapper.ClassifyError("\"usageLimitExceeded\"", "Turn failed."));
+
+    [Fact]
+    public void Codex_retrying_error_is_never_a_usage_limit()
+    {
+        var ev = MapLines([JsonSerializer.Serialize(new { method = "error", @params = new { error = new { message = LimitText }, willRetry = true } })]);
+        Assert.Equal(ProviderErrorKind.Other, Assert.IsType<ProviderError>(Assert.Single(ev)).Kind);
+    }
+
+    [Fact]
+    public void ParseRetryTime_gives_the_next_occurrence_of_the_local_time()
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("test", TimeSpan.FromHours(1), "test", "test");
+        DateTimeOffset At(int day, int hour, int minute) => new(2026, 12, day, hour, minute, 0, TimeSpan.FromHours(1));
+        Assert.Equal(At(26, 22, 34), CodexEventMapper.ParseRetryTime(LimitText, At(26, 22, 4), zone));
+        Assert.Equal(At(27, 22, 34), CodexEventMapper.ParseRetryTime(LimitText, At(26, 23, 0), zone));
+        Assert.Null(CodexEventMapper.ParseRetryTime("try again later", At(26, 22, 4), zone));
+        Assert.Null(CodexEventMapper.ParseRetryTime("try again at Dec 28th, 2026 10:34 PM.", At(26, 22, 4), zone));
+    }
+
+    [Theory]
+    [InlineData("10:34 PM", "2026-12-26T22:34:03+01:00", null)]
+    [InlineData("10:34 PM", "2026-12-26T22:38:59+01:00", null)]
+    [InlineData("10:34 PM", "2026-12-26T22:40:00+01:00", "2026-12-27T22:34:00+01:00")]
+    [InlineData("11:59 PM", "2026-12-27T00:01:00+01:00", null)]
+    public void ParseRetryTime_gives_nothing_for_a_time_that_has_just_passed(string time, string now, string? expected)
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("test", TimeSpan.FromHours(1), "test", "test");
+        var parsed = CodexEventMapper.ParseRetryTime($"try again at {time}.", DateTimeOffset.Parse(now, CultureInfo.InvariantCulture), zone);
+        Assert.Equal(expected == null ? null : DateTimeOffset.Parse(expected, CultureInfo.InvariantCulture), parsed);
     }
 }
 

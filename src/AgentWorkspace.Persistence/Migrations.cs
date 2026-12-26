@@ -67,13 +67,20 @@ internal static class Migrations
             count INTEGER NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL);
         CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """,
+        """
+        ALTER TABLE agents ADD COLUMN fallbacks_json TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE tasks ADD COLUMN limit_restarts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN continues_task_id TEXT;
+        ALTER TABLE task_attempts ADD COLUMN limit_cut INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE task_attempts ADD COLUMN observed_json TEXT NOT NULL DEFAULT '[]';
+        """,
     ];
 
-    public static void Apply(SqliteConnection c)
+    public static void Apply(SqliteConnection c, int upTo = int.MaxValue)
     {
         c.Exec(null, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);");
         var current = Convert.ToInt32(c.Scalar(null, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;") ?? 0);
-        for (var v = current; v < Scripts.Length; v++)
+        for (var v = current; v < Math.Min(upTo, Scripts.Length); v++)
         {
             using var tx = c.BeginTransaction();
             c.Exec(tx, Scripts[v]);

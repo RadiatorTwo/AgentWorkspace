@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Abstractions;
@@ -97,13 +99,14 @@ public class DesktopTests(HeadlessFixture ui)
         }
     }
 
-    private static async Task<Shell> StartAsync(bool show = true)
+    private static async Task<Shell> StartAsync(bool show = true, params MockProvider[] extraProviders)
     {
         var claude = new MockProvider("claude"); var codex = new MockProvider("codex");
         var sp = AppHost.Build(TestHost.NewDir("desktop-data"), new AvaloniaUiPump(), s =>
         {
             s.RemoveAll<IAgentProvider>();
             s.AddSingleton<IAgentProvider>(claude); s.AddSingleton<IAgentProvider>(codex);
+            foreach (var extra in extraProviders) s.AddSingleton<IAgentProvider>(extra);
         });
         var vm = sp.GetRequiredService<MainViewModel>();
         var window = new MainWindow { DataContext = vm, Width = 1500, Height = 900 };
@@ -388,6 +391,311 @@ public class DesktopTests(HeadlessFixture ui)
         Assert.Equal("Light", s.Settings.Current.Theme);
         Assert.DoesNotContain("token", (await shell.Sp.GetRequiredService<ISettingsStore>().GetAsync("app.settings"))!.ToLowerInvariant());   // no credentials in settings
         window.Close();
+    });
+    /// <summary>Stores a worker agent with the given fallback chain and opens the settings with it selected.</summary>
+    private static async Task<(SettingsViewModel Settings, AgentEditorItem Agent)> OpenAgentEditorAsync(Shell shell, params AgentFallback[] fallbacks)
+    {
+        await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_fb", Name = "Chain", ProviderId = "claude", RoleType = AgentRoleType.Worker, Prompt = "work", Fallbacks = fallbacks });
+        var settings = new SettingsViewModel(shell.S, shell.Vm);
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Any(a => a.Id == "agent_fb") && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
+        var agent = settings.Agents.First(a => a.Id == "agent_fb");
+        settings.SelectedAgent = agent;
+        return (settings, agent);
+    }
+
+    [Fact]
+    public Task Agent_editor_loads_and_saves_fallbacks_in_order() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        AgentFallback a = new("codex", "mock-default", "high"), b = new("claude", "", "low");
+        var (settings, agent) = await OpenAgentEditorAsync(shell, a, b);
+        Assert.Equal([a, b], agent.Fallbacks.Select(r => r.ToFallback()));
+        Assert.Equal([1, 2], agent.Fallbacks.Select(r => r.Number));
+        Assert.False(agent.IsDirty);
+
+        agent.MoveFallbackUpCommand.Execute(agent.Fallbacks[1]);
+        Assert.Equal([b, a], agent.ToDefinition().Fallbacks);
+        Assert.Equal([1, 2], agent.Fallbacks.Select(r => r.Number));
+        Assert.True(agent.IsDirty);
+        agent.MoveFallbackDownCommand.Execute(agent.Fallbacks[0]);
+        Assert.Equal([a, b], agent.ToDefinition().Fallbacks);
+        agent.MoveFallbackUpCommand.Execute(agent.Fallbacks[0]);       // already first
+        agent.MoveFallbackDownCommand.Execute(agent.Fallbacks[1]);     // already last
+        Assert.Equal([a, b], agent.ToDefinition().Fallbacks);
+
+        agent.MoveFallbackUpCommand.Execute(agent.Fallbacks[1]);
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        Assert.Equal([b, a], (await shell.S.Agents.GetAgentAsync("agent_fb"))!.Fallbacks);
+    });
+
+    [Fact]
+    public Task Duplicating_and_overriding_an_agent_keeps_its_fallbacks() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        var project = (await shell.Vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-fallbacks")))!;
+        await HeadlessFixture.Until(() => shell.Vm.SelectedProject?.Id == project.Id, what: "project selection");
+        AgentFallback a = new("codex", "mock-default", "high"), b = new("claude");
+        var (settings, agent) = await OpenAgentEditorAsync(shell, a, b);
+
+        settings.DuplicateAgentCommand.Execute(null);
+        var copyId = settings.SelectedAgent!.Id;
+        Assert.NotEqual(agent.Id, copyId);
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        Assert.Equal([a, b], (await shell.S.Agents.GetAgentAsync(copyId))!.Fallbacks);
+
+        await HeadlessFixture.Until(() => settings.Agents.Any(x => x.Id == copyId && !x.IsDirty), what: "reload");
+        settings.SelectedAgent = settings.Agents.First(x => x.Id == agent.Id);
+        settings.CreateOverrideCommand.Execute(null);
+        Assert.True(settings.SelectedAgent!.IsOverride);
+        var overrideId = settings.SelectedAgent.Id;
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        Assert.Equal([a, b], (await shell.S.Agents.GetAgentAsync(overrideId))!.Fallbacks);
+    });
+
+    [Fact]
+    public Task Adding_and_removing_a_fallback_marks_the_agent_dirty() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        var (_, agent) = await OpenAgentEditorAsync(shell);
+        Assert.False(agent.IsDirty);
+        agent.AddFallbackCommand.Execute(null);
+        var row = Assert.Single(agent.Fallbacks);
+        Assert.Equal(new AgentFallback("codex"), row.ToFallback());       // first provider that differs from the primary
+        Assert.Equal(["mock-default"], row.ModelOptions);
+        Assert.True(agent.IsDirty);
+
+        agent.IsDirty = false;
+        row.Effort = "high";
+        Assert.True(agent.IsDirty);
+
+        agent.IsDirty = false;
+        agent.RemoveFallbackCommand.Execute(row);
+        Assert.Empty(agent.Fallbacks);
+        Assert.True(agent.IsDirty);
+
+        Assert.False(agent.IsCoordinator);
+        agent.RoleType = AgentRoleType.Coordinator;
+        Assert.True(agent.IsCoordinator);
+    });
+
+    [Fact]
+    public Task Changing_a_rows_provider_refills_its_model_options() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        shell.Codex.Models.Clear();
+        shell.Codex.Models.Add(new ModelInfo("codex-only", "Codex", null, ["medium"], "medium", true));
+        var (_, agent) = await OpenAgentEditorAsync(shell, new AgentFallback("claude", "mock-default", "max"));
+        var row = agent.Fallbacks[0];
+        Assert.Equal(["mock-default"], row.ModelOptions);
+        Assert.Equal(["low", "high", "max", ModelResolver.HighestEffort], row.EffortOptions);
+
+        row.ProviderId = "codex";
+        Assert.Equal(["codex-only"], row.ModelOptions);
+        Assert.Equal(["medium", ModelResolver.HighestEffort], row.EffortOptions);
+        Assert.Equal(new AgentFallback("codex"), row.ToFallback());
+
+        // values the new provider also offers are kept
+        row.Effort = ModelResolver.HighestEffort;
+        row.ProviderId = "claude";
+        Assert.Equal(new AgentFallback("claude", "", ModelResolver.HighestEffort), row.ToFallback());
+    });
+
+    [Fact]
+    public Task Unusable_fallback_is_a_warning_and_does_not_block_saving() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        shell.Codex.Unenforceable.Add(new EffectivePermission(PermissionCategory.Network, PermissionLevel.Deny, PermissionLevel.Allow, EnforcementKind.Unenforceable, "none"));
+        AgentFallback unknown = new("nope"), effort = new("claude", "mock-default", "ultra"), policy = new("codex");
+        var (settings, agent) = await OpenAgentEditorAsync(shell, unknown, effort, policy);
+        Assert.True(agent.IsValid, agent.Validation);
+        Assert.Contains("Fallback 1: Unknown provider 'nope'.", agent.Validation);
+        Assert.Contains("Fallback 2: Effort 'ultra' is not supported", agent.Validation);
+        Assert.Contains("Fallback 3: Mock codex cannot enforce: Network=Deny", agent.Validation);
+
+        agent.Name = "Chain renamed";
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        var saved = (await shell.S.Agents.GetAgentAsync("agent_fb"))!;
+        Assert.Equal("Chain renamed", saved.Name);
+        Assert.Equal([unknown, effort, policy], saved.Fallbacks);
+    });
+
+    [Fact]
+    public Task Agent_editor_renders_the_fallback_rows_without_changing_them() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        AgentFallback a = new("codex", "", "high"), b = new("nope", "some-model", "low");
+        var (settings, agent) = await OpenAgentEditorAsync(shell, a, b);
+        agent.RoleType = AgentRoleType.Coordinator;
+        agent.IsDirty = false;
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        window.GetVisualDescendants().OfType<TabControl>().First().SelectedIndex = 1;
+        Dispatcher.UIThread.RunJobs();
+        var texts = window.GetVisualDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
+        Assert.Contains("Used for worker tasks when a provider is at its usage limit.", texts);
+        Assert.Contains("Fallbacks currently apply to worker tasks only.", texts);
+        Assert.Equal(2, window.GetVisualDescendants().OfType<Button>().Count(x => x.Content as string == "✕"));
+        Assert.Equal([a, b], agent.ToDefinition().Fallbacks);
+        Assert.False(agent.IsDirty);
+
+        // reordering through the rendered button keeps every row's values
+        var down = window.GetVisualDescendants().OfType<Button>().First(x => x.Content as string == "↓");
+        down.Command!.Execute(down.CommandParameter);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal([b, a], agent.ToDefinition().Fallbacks);
+        window.GetVisualDescendants().OfType<Button>().First(x => x.Content as string == "✕").BringIntoView();
+        HeadlessFixture.Shot(window, "settings-fallbacks");
+        window.Close();
+    });
+
+    /// <summary>A project with a coordinator session (claude) and a worker agent on codex with the extra provider mockw2 as fallback.</summary>
+    private static async Task<Func<string, Task<TaskItemViewModel>>> StartFallbackTeamAsync(Shell shell, bool fallback = true)
+    {
+        var dev = (await shell.S.Agents.ListAgentsAsync()).First(a => a.ProviderId == "codex" && a.RoleType == AgentRoleType.Worker);
+        await shell.S.Agents.UpsertAgentAsync(dev with { Model = "", Effort = "", Fallbacks = fallback ? [new("mockw2")] : [] });
+        await shell.Vm.OnRolesChangedAsync();
+        var project = (await shell.Vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-provider")))!;
+        await HeadlessFixture.Until(() => shell.Vm.SelectedProject?.Id == project.Id && shell.Vm.TeamAgents.Count == 6, what: "project selection");
+        var titles = new ConcurrentQueue<string>();
+        shell.Claude.Handler = Coordinator;
+        await shell.Vm.NewCoordinatorSessionCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => shell.Vm.SelectedChat is { IsLoaded: true }, what: "chat tab");
+        var chat = shell.Vm.SelectedChat!;
+
+        return async title =>
+        {
+            titles.Enqueue(title);
+            chat.Input = "go";
+            chat.SendCommand.Execute(null);
+            await HeadlessFixture.Until(() => shell.Vm.Tasks.Items.Any(i => i.Title == title && i.IsDone), what: "completion of " + title);
+            return shell.Vm.Tasks.Items.First(i => i.Title == title);
+        };
+
+        async IAsyncEnumerable<AgentEvent> Coordinator(MockSession s, string prompt, [EnumeratorCancellation] CancellationToken ct)
+        {
+            if (titles.TryDequeue(out var title)) await s.CallToolAsync("delegate_task", T(dev.Id, title, "read"), ct);
+            yield return new MessageCompleted("m", "ok");
+            yield return new TurnCompleted(TurnOutcome.Completed, "ok", null);
+        }
+    }
+
+    private static void Block(Shell shell, string providerId, bool reached, DateTimeOffset? until = null) =>
+        shell.Sp.GetRequiredService<ProviderLimitTracker>().Report(providerId, new UsageLimitStatus("t", reached, until, ""));
+
+    [Fact]
+    public Task Task_row_names_the_provider_when_it_is_not_the_primary() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("mockw2"));
+        var run = await StartFallbackTeamAsync(shell);
+        var onPrimary = await run("A");
+        Assert.DoesNotContain(" on ", onPrimary.Meta);
+
+        Block(shell, "codex", true, DateTimeOffset.UtcNow.AddHours(1));
+        var onFallback = await run("B");
+        Assert.EndsWith(" · on mockw2", onFallback.Meta);
+
+        // the same after the list is loaded from the store
+        await shell.Vm.Tasks.LoadAsync(shell.Vm.SelectedProject!.Id);
+        await HeadlessFixture.Until(() => shell.Vm.Tasks.Items.Count == 2 && !shell.Vm.Tasks.Items.Contains(onFallback), what: "reload");
+        Assert.EndsWith(" · on mockw2", shell.Vm.Tasks.Items.First(i => i.Title == "B").Meta);
+        Assert.DoesNotContain(" on ", shell.Vm.Tasks.Items.First(i => i.Title == "A").Meta);
+    });
+
+    [Fact]
+    public Task Saving_a_fallback_starts_a_task_that_waits_for_its_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("mockw2"));
+        var run = await StartFallbackTeamAsync(shell, fallback: false);
+        Block(shell, "codex", true, DateTimeOffset.UtcNow.AddHours(1));
+        var finished = run("A");
+        var scheduler = shell.Sp.GetRequiredService<AgentWorkspace.Orchestration.TaskScheduler>();
+        await HeadlessFixture.Until(() => shell.Vm.Tasks.Items.Any(i => i.Title == "A" && scheduler.WaitReason(i.Id) != null) && !shell.Vm.SelectedChat!.IsBusy, what: "waiting task");
+        var taskId = shell.Vm.Tasks.Items.First(i => i.Title == "A").Id;
+        var dev = (await shell.Sp.GetRequiredService<ITaskStore>().GetTaskAsync(taskId))!.AgentId;
+
+        using var settings = new SettingsViewModel(shell.S, shell.Vm);
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Any(a => a.Id == dev) && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
+        var agent = settings.SelectedAgent = settings.Agents.First(a => a.Id == dev);
+        agent.AddFallbackCommand.Execute(null);
+        agent.Fallbacks[0].ProviderId = "mockw2";
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+
+        Assert.EndsWith(" · on mockw2", (await finished).Meta);
+    });
+
+    [Fact]
+    public Task Attempt_history_marks_limit_cut_attempts_and_shows_their_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("mockw2"));
+        shell.Codex.Handler = (_, _, _) => CutByLimit();
+        var run = await StartFallbackTeamAsync(shell);
+        var item = await run("A");
+        shell.Vm.ShowTask(item.Id);
+        await HeadlessFixture.Until(() => shell.Vm.Tasks.HasSelection && shell.Vm.Tasks.Detail.Contains("#2"), what: "task detail");
+        var lines = shell.Vm.Tasks.Detail.ReplaceLineEndings("\n").Split('\n');
+        var cut = Assert.Single(lines, l => l.StartsWith("- #1 "));
+        Assert.StartsWith("- #1 cut off by usage limit · codex · mock-default · started ", cut);
+        Assert.Contains(" · usage limit reached on codex", cut);
+        Assert.StartsWith("- #2 Completed · mockw2 · mock-default · started ", Assert.Single(lines, l => l.StartsWith("- #2 ")));
+
+        static async IAsyncEnumerable<AgentEvent> CutByLimit()
+        {
+            await Task.Yield();
+            yield return new ProviderError(ProviderErrorKind.UsageLimit, "limit");
+            yield return new TurnCompleted(TurnOutcome.Failed, "", "limit");
+        }
+    });
+
+    [Fact]
+    public Task Provider_info_shows_and_clears_the_limit_text() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        Block(shell, "claude", true, DateTimeOffset.UtcNow.AddHours(1));
+        using var settings = new SettingsViewModel(shell.S, shell.Vm);
+        ProviderInfoViewModel claude = settings.Providers.First(p => p.Provider.Id == "claude"), codex = settings.Providers.First(p => p.Provider.Id == "codex");
+        Assert.StartsWith("At usage limit until ", claude.LimitText);       // already blocked when the settings open
+        Assert.Equal("", codex.LimitText);
+
+        Block(shell, "codex", true, DateTimeOffset.UtcNow.AddHours(1));
+        await HeadlessFixture.Until(() => codex.LimitText.StartsWith("At usage limit until "), what: "limit text");
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.IsEffectivelyVisible && t.Text == codex.LimitText);
+
+        Block(shell, "codex", false);
+        await HeadlessFixture.Until(() => codex.LimitText == "", what: "cleared limit text");
+        window.Close();
+
+        settings.Dispose();
+        Block(shell, "codex", true, DateTimeOffset.UtcNow.AddHours(1));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("", codex.LimitText);
+    });
+
+    [Fact]
+    public Task Provider_limit_text_includes_the_day_for_a_later_day() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = new SettingsViewModel(shell.S, shell.Vm);
+        var codex = settings.Providers.First(p => p.Provider.Id == "codex");
+        var until = DateTimeOffset.UtcNow.AddDays(3);
+        Block(shell, "codex", true, until);
+        await HeadlessFixture.Until(() => codex.LimitText.Length > 0, what: "limit text");
+        Assert.Equal("At usage limit until " + until.ToLocalTime().ToString("ddd HH:mm", CultureInfo.InvariantCulture), codex.LimitText);
+    });
+
+    [Fact]
+    public Task Changing_to_a_provider_without_a_model_list_keeps_model_and_effort() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        shell.Codex.Models.Clear();
+        var (_, agent) = await OpenAgentEditorAsync(shell, new AgentFallback("claude", "mock-default", "max"));
+        var row = agent.Fallbacks[0];
+        row.ProviderId = "codex";
+        Assert.Equal(new AgentFallback("codex", "mock-default", "max"), row.ToFallback());
     });
 }
 

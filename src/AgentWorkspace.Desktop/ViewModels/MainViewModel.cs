@@ -231,6 +231,7 @@ public sealed partial class MainViewModel : ObservableObject
                     break;
                 case AgentSessionRecord s:
                     _sessionLabels[s.Id] = AgentName(s.AgentId);
+                    Tasks.OnSessionChanged(s);
                     _chatsBySession.GetValueOrDefault(s.Id)?.OnSessionChanged(s);
                     if (s.ProjectId == SelectedProject?.Id) UpsertSession(s);
                     break;
@@ -349,6 +350,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>Called after roles or teams were edited: refreshes names and the team panel.</summary>
     public async Task OnRolesChangedAsync()
     {
+        _s.Scheduler.Signal(); // a queued task may be able to run with the changed agent
         await ReloadAgentsAsync();
         await LoadProjectAsync(SelectedProject?.Project);
     }

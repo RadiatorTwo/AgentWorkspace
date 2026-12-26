@@ -25,6 +25,8 @@ public sealed partial class ProviderInfoViewModel(IAgentProvider provider) : Obs
     public ObservableCollection<string> Models { get; } = [];
     [ObservableProperty] private string _status = "Not checked yet.";
     [ObservableProperty] private bool _isOk;
+    /// <summary>Until when a usage limit blocks the provider. Empty while it is free.</summary>
+    [ObservableProperty] private string _limitText = "";
     public IReadOnlyList<ModelInfo> ModelInfos { get; set; } = [];
 }
 
@@ -40,6 +42,42 @@ public sealed partial class PermissionRow(PermissionCategory category, Permissio
     partial void OnLevelChanged(PermissionLevel value) => changed();
 }
 
+/// <summary>One entry of an agent's fallback chain in the editor.</summary>
+public sealed partial class FallbackRowViewModel : ObservableObject
+{
+    private readonly SettingsViewModel _owner;
+    private readonly Action _changed;
+    public FallbackRowViewModel(AgentFallback f, SettingsViewModel owner, Action changed)
+    {
+        _owner = owner; _changed = changed; _providerId = f.ProviderId; _model = f.Model; _effort = f.Effort;
+    }
+
+    public ObservableCollection<string> ModelOptions { get; } = [];
+    public ObservableCollection<string> EffortOptions { get; } = [];
+    private string _providerId;
+    [ObservableProperty] private string _model;
+    [ObservableProperty] private string _effort;
+    /// <summary>Position in the chain, starting at 1.</summary>
+    [ObservableProperty] private int _number;
+
+    /// <summary>A row always names a provider. The empty selection a ComboBox writes back while the list is rebuilt (move, remove), or for a
+    /// provider it does not list, is ignored.</summary>
+    public string ProviderId
+    {
+        get => _providerId;
+        set
+        {
+            if (string.IsNullOrEmpty(value) || !SetProperty(ref _providerId, value)) return;
+            _owner.FillOptions(this); _owner.DropUnoffered(this); _changed();
+        }
+    }
+
+    partial void OnModelChanged(string value) { _owner.FillEfforts(this); _changed(); }
+    partial void OnEffortChanged(string value) => _changed();
+
+    public AgentFallback ToFallback() => new(ProviderId, (Model ?? "").Trim(), (Effort ?? "").Trim());
+}
+
 public sealed partial class AgentEditorItem : ObservableObject
 {
     private readonly SettingsViewModel _owner;
@@ -48,6 +86,8 @@ public sealed partial class AgentEditorItem : ObservableObject
         _owner = owner; Id = a.Id; ProjectId = a.ProjectId; TemplateId = a.TemplateId; ModelPreference = a.ModelPreference;
         _name = a.Name; _providerId = a.ProviderId; _model = a.Model; _effort = a.Effort; _roleType = a.RoleType; _prompt = a.Prompt; _maxConcurrency = a.MaxConcurrency;
         foreach (var c in Enum.GetValues<PermissionCategory>()) Permissions.Add(new PermissionRow(c, a.Permissions.Get(c), Touch));
+        foreach (var f in a.Fallbacks) Fallbacks.Add(new FallbackRowViewModel(f, owner, Touch));
+        Renumber();
     }
 
     public string Id { get; }
@@ -56,6 +96,8 @@ public sealed partial class AgentEditorItem : ObservableObject
     public string ModelPreference { get; }
     public bool IsOverride => ProjectId != null && TemplateId != null;
     public ObservableCollection<PermissionRow> Permissions { get; } = [];
+    public ObservableCollection<FallbackRowViewModel> Fallbacks { get; } = [];
+    public bool IsCoordinator => RoleType == AgentRoleType.Coordinator;
     public ObservableCollection<string> ModelOptions { get; } = [];
     public ObservableCollection<string> EffortOptions { get; } = [];
     public static IReadOnlyList<AgentRoleType> RoleTypes { get; } = Enum.GetValues<AgentRoleType>();
@@ -63,7 +105,7 @@ public sealed partial class AgentEditorItem : ObservableObject
     [ObservableProperty] private string _providerId;
     [ObservableProperty] private string _model;
     [ObservableProperty] private string _effort;
-    [ObservableProperty] private AgentRoleType _roleType;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsCoordinator))] private AgentRoleType _roleType;
     [ObservableProperty] private string _prompt;
     [ObservableProperty] private decimal? _maxConcurrency;
     [ObservableProperty] private string _validation = "";
@@ -81,6 +123,44 @@ public sealed partial class AgentEditorItem : ObservableObject
     partial void OnPromptChanged(string value) => Touch();
     partial void OnMaxConcurrencyChanged(decimal? value) => Touch();
 
+    [RelayCommand]
+    private void AddFallback()
+    {
+        var provider = _owner.ProviderIds.FirstOrDefault(id => id != ProviderId) ?? ProviderId;
+        var row = new FallbackRowViewModel(new AgentFallback(provider), _owner, Touch);
+        _owner.FillOptions(row);
+        Fallbacks.Add(row);
+        FallbacksChanged();
+    }
+
+    [RelayCommand]
+    private void RemoveFallback(FallbackRowViewModel row)
+    {
+        if (Fallbacks.Remove(row)) FallbacksChanged();
+    }
+
+    [RelayCommand]
+    private void MoveFallbackUp(FallbackRowViewModel row) => MoveFallback(row, -1);
+
+    [RelayCommand]
+    private void MoveFallbackDown(FallbackRowViewModel row) => MoveFallback(row, 1);
+
+    private void MoveFallback(FallbackRowViewModel row, int offset)
+    {
+        var from = Fallbacks.IndexOf(row);
+        var to = from + offset;
+        if (from < 0 || to < 0 || to >= Fallbacks.Count) return;
+        Fallbacks.Move(from, to);
+        FallbacksChanged();
+    }
+
+    private void FallbacksChanged() { Renumber(); Touch(); }
+
+    private void Renumber()
+    {
+        for (var i = 0; i < Fallbacks.Count; i++) Fallbacks[i].Number = i + 1;
+    }
+
     public PermissionPolicy Policy()
     {
         var p = new PermissionPolicy();
@@ -91,6 +171,7 @@ public sealed partial class AgentEditorItem : ObservableObject
     public AgentDefinition ToDefinition() => new()
     {
         Id = Id, Name = Name.Trim(), ProviderId = ProviderId, Model = (Model ?? "").Trim(), Effort = (Effort ?? "").Trim(), ModelPreference = ModelPreference, RoleType = RoleType, Prompt = Prompt ?? "",
+        Fallbacks = Fallbacks.Select(f => f.ToFallback()).ToList(),
         Permissions = Policy(), MaxConcurrency = (int)Math.Clamp(MaxConcurrency ?? 1, 1, 16), ProjectId = ProjectId, TemplateId = TemplateId,
     };
 }
@@ -131,7 +212,7 @@ public sealed partial class TeamEditorItem : ObservableObject
 }
 
 /// <summary>Settings, provider information and the role/team editors.</summary>
-public sealed partial class SettingsViewModel : ObservableObject
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _s; private readonly MainViewModel _main;
     private readonly Dictionary<string, IReadOnlyList<ModelInfo>> _models = new();
@@ -147,7 +228,21 @@ public sealed partial class SettingsViewModel : ObservableObject
         _theme = c.Theme; _toastsEnabled = c.ToastsEnabled; _toastSeconds = c.ToastSeconds; _toastMinSeverity = c.ToastMinSeverity;
         foreach (var p in services.Providers.All) Providers.Add(new ProviderInfoViewModel(p));
         ProjectName = main.SelectedProject?.Name;
+        services.Limits.Changed += OnProviderLimitChanged;
+        foreach (var info in Providers) UpdateLimitText(info);
     }
+
+    /// <summary>Releases the subscription to the application-wide limit tracker; called when the settings window closes.</summary>
+    public void Dispose() => _s.Limits.Changed -= OnProviderLimitChanged;
+
+    /// <summary>Raised on any thread; the block is read on the UI thread so that the latest state wins.</summary>
+    private void OnProviderLimitChanged(string providerId) => _s.Pump.Post(() =>
+    {
+        foreach (var info in Providers.Where(p => string.Equals(p.Provider.Id, providerId, StringComparison.OrdinalIgnoreCase))) UpdateLimitText(info);
+    });
+
+    private void UpdateLimitText(ProviderInfoViewModel info) => info.LimitText = _s.Limits.BlockedUntil(info.Provider.Id) is { } until
+        ? $"At usage limit until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
 
     public ObservableCollection<ProviderInfoViewModel> Providers { get; } = [];
     public ObservableCollection<AgentEditorItem> Agents { get; } = [];
@@ -253,18 +348,47 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     internal void FillOptions(AgentEditorItem a)
     {
-        a.ModelOptions.Clear();
-        foreach (var m in _models.GetValueOrDefault(a.ProviderId, [])) a.ModelOptions.Add(m.Id);
+        FillModels(a.ModelOptions, a.ProviderId);
         FillEfforts(a);
+        foreach (var row in a.Fallbacks) FillOptions(row);
     }
 
-    internal void FillEfforts(AgentEditorItem a)
+    internal void FillOptions(FallbackRowViewModel row)
     {
-        var models = _models.GetValueOrDefault(a.ProviderId, []);
-        var model = string.IsNullOrWhiteSpace(a.Model) ? models.FirstOrDefault(m => m.IsDefault) : models.FirstOrDefault(m => string.Equals(m.Id, a.Model.Trim(), StringComparison.OrdinalIgnoreCase) || string.Equals(m.ResolvedModel, a.Model.Trim(), StringComparison.OrdinalIgnoreCase));
-        a.EffortOptions.Clear();
-        foreach (var e in model?.SupportedEfforts ?? []) a.EffortOptions.Add(e);
-        if (a.EffortOptions.Count > 0) a.EffortOptions.Add(ModelResolver.HighestEffort);
+        FillModels(row.ModelOptions, row.ProviderId);
+        FillEfforts(row);
+    }
+
+    internal void FillEfforts(AgentEditorItem a) => FillEfforts(a.EffortOptions, a.ProviderId, a.Model);
+    internal void FillEfforts(FallbackRowViewModel row) => FillEfforts(row.EffortOptions, row.ProviderId, row.Model);
+
+    /// <summary>After a row changed its provider: model and effort of the old provider are cleared unless the new one offers them too.</summary>
+    internal void DropUnoffered(FallbackRowViewModel row)
+    {
+        // Without a model list (still loading, or the check failed) nothing shows that the provider lacks the value.
+        if (ModelsOf(row.ProviderId).Count == 0) return;
+        if (!string.IsNullOrWhiteSpace(row.Model) && FindModel(row.ProviderId, row.Model) == null) row.Model = "";
+        if (!string.IsNullOrWhiteSpace(row.Effort) && !row.EffortOptions.Contains(row.Effort.Trim())) row.Effort = "";
+    }
+
+    private IReadOnlyList<ModelInfo> ModelsOf(string? providerId) => _models.GetValueOrDefault(providerId ?? "", []);
+
+    /// <summary>The named model as the provider reports it; its default model when no name is given.</summary>
+    private ModelInfo? FindModel(string? providerId, string? model) => string.IsNullOrWhiteSpace(model)
+        ? ModelsOf(providerId).FirstOrDefault(m => m.IsDefault)
+        : ModelsOf(providerId).FirstOrDefault(m => string.Equals(m.Id, model.Trim(), StringComparison.OrdinalIgnoreCase) || string.Equals(m.ResolvedModel, model.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    private void FillModels(ObservableCollection<string> options, string? providerId)
+    {
+        options.Clear();
+        foreach (var m in ModelsOf(providerId)) options.Add(m.Id);
+    }
+
+    private void FillEfforts(ObservableCollection<string> options, string? providerId, string? model)
+    {
+        options.Clear();
+        foreach (var e in FindModel(providerId, model)?.SupportedEfforts ?? []) options.Add(e);
+        if (options.Count > 0) options.Add(ModelResolver.HighestEffort);
     }
 
     /// <summary>Validates against what the provider reports. Unsupported model/effort combinations are rejected here, not at run time.</summary>
@@ -284,17 +408,37 @@ public sealed partial class SettingsViewModel : ObservableObject
                 row.Effective = e == null ? "" : $"{e.Enforcement}: {e.Mechanism}";
                 row.IsUnenforceable = e is { Enforcement: EnforcementKind.Unenforceable } && e.Requested != PermissionLevel.Allow;
             }
-            if (effective.Unenforceable.Any()) problems.Add($"{provider.DisplayName} cannot enforce: {string.Join(", ", effective.Unenforceable.Select(u => $"{u.Category}={u.Requested}"))}. Sessions with this policy are refused (fail closed).");
+            if (UnenforceableProblem(provider, effective) is { } unenforceable) problems.Add(unenforceable);
             if (a.RoleType == AgentRoleType.Coordinator && provider.Capabilities.McpClient != Support.Supported) problems.Add($"{provider.DisplayName} is not verified as a coordinator (orchestrator MCP attachment: {provider.Capabilities.McpClient}).");
             if (a.RoleType == AgentRoleType.Coordinator && policy.Delegation == PermissionLevel.Deny) problems.Add("A coordinator needs the Delegation permission.");
-            if (_models.TryGetValue(a.ProviderId, out var models) && models.Count > 0)
-            {
-                try { if (ModelResolver.Resolve(a.ToDefinition(), models).Warning is { } w) problems.Add(w); }
-                catch (ProviderException ex) { problems.Add(ex.Message); }
-            }
+            if (ModelProblem(a.ToDefinition()) is { } model) problems.Add(model);
         }
-        a.Validation = string.Join("\n", problems);
         a.IsValid = !problems.Any(p => !p.Contains("passed through"));
+        // Problems of a fallback are only warnings: the entry is skipped at run time, so they never block saving.
+        foreach (var row in a.Fallbacks) problems.AddRange(FallbackProblems(a, row).Select(p => $"Fallback {row.Number}: {p}"));
+        a.Validation = string.Join("\n", problems);
+    }
+
+    private IEnumerable<string> FallbackProblems(AgentEditorItem a, FallbackRowViewModel row)
+    {
+        var provider = _s.Providers.Find(row.ProviderId);
+        if (provider == null) { yield return $"Unknown provider '{row.ProviderId}'."; yield break; }
+        if (UnenforceableProblem(provider, provider.DescribeEffectivePolicy(a.Policy())) is { } unenforceable) yield return unenforceable;
+        var f = row.ToFallback();
+        if (ModelProblem(a.ToDefinition() with { ProviderId = f.ProviderId, Model = f.Model, Effort = f.Effort }) is { } model) yield return model;
+    }
+
+    private static string? UnenforceableProblem(IAgentProvider provider, EffectivePolicy effective) => effective.Unenforceable.Any()
+        ? $"{provider.DisplayName} cannot enforce: {string.Join(", ", effective.Unenforceable.Select(u => $"{u.Category}={u.Requested}"))}. Sessions with this policy are refused (fail closed)."
+        : null;
+
+    /// <summary>What the provider's model list says against the definition's model and effort; null when nothing or no list is known.</summary>
+    private string? ModelProblem(AgentDefinition definition)
+    {
+        var models = ModelsOf(definition.ProviderId);
+        if (models.Count == 0) return null;
+        try { return ModelResolver.Resolve(definition, models).Warning; }
+        catch (ProviderException ex) { return ex.Message; }
     }
 
     // ------------------------------------------------------------ general settings

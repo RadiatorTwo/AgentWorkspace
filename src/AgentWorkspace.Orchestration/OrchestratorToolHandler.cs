@@ -90,7 +90,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
 
     private JsonObject Brief(TaskRecord t, string? agentName = null)
     {
-        var o = new JsonObject { ["task_id"] = t.Id, ["title"] = t.Title, ["agent_id"] = t.AgentId, ["state"] = t.State.ToString(), ["intent"] = t.Intent.ToString().ToLowerInvariant(), ["attempts"] = t.AttemptCount };
+        var o = new JsonObject { ["task_id"] = t.Id, ["title"] = t.Title, ["agent_id"] = t.AgentId, ["state"] = t.State.ToString(), ["intent"] = t.Intent.ToString().ToLowerInvariant(), ["attempts"] = t.CountedAttempts };
         if (agentName != null) o["agent"] = agentName;
         if (t.DependsOn.Count > 0) o["depends_on"] = new JsonArray(t.DependsOn.Select(d => (JsonNode)d).ToArray());
         if (t.StateReason != null) o["state_reason"] = t.StateReason;
@@ -354,7 +354,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
         {
             Id = Ids.New("tsk"), WorkflowId = c.Workflow.Id, ProjectId = c.Project.Id, AgentId = agent.Id, Title = title, Instructions = message, WorkingDirectory = source.WorkingDirectory,
             Intent = intent, FileScope = source.FileScope, Fingerprint = TaskScheduler.Fingerprint(agent.Id, title, message + source.Id, source.WorkingDirectory, intent),
-            WorkerSessionId = source.WorkerSessionId, CreatedAt = now, UpdatedAt = now,
+            WorkerSessionId = source.WorkerSessionId, ContinuesTaskId = source.Id, CreatedAt = now, UpdatedAt = now,
         };
         var (created, dup) = await store.CreateTaskAsync(task).ConfigureAwait(false);
         if (!dup) { events.RaiseTaskChanged(created); engine.Value.RecordActivity(c.Workflow.Id); }

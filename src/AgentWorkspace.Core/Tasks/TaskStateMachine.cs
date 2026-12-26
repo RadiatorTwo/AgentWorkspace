@@ -7,9 +7,9 @@ public static class TaskStateMachine
         [TaskState.Created] = [TaskState.Queued, TaskState.WaitingForDependency, TaskState.Cancelled],
         [TaskState.WaitingForDependency] = [TaskState.Queued, TaskState.Cancelled, TaskState.Failed, TaskState.Paused],
         [TaskState.Queued] = [TaskState.Running, TaskState.Cancelled, TaskState.Paused, TaskState.WaitingForDependency, TaskState.Failed],
-        [TaskState.Running] = [TaskState.WaitingForApproval, TaskState.WaitingForInput, TaskState.Review, TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
-        [TaskState.WaitingForApproval] = [TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted, TaskState.Completed],
-        [TaskState.WaitingForInput] = [TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
+        [TaskState.Running] = [TaskState.Queued, TaskState.WaitingForApproval, TaskState.WaitingForInput, TaskState.Review, TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
+        [TaskState.WaitingForApproval] = [TaskState.Queued, TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted, TaskState.Completed],
+        [TaskState.WaitingForInput] = [TaskState.Queued, TaskState.Running, TaskState.Failed, TaskState.Cancelled, TaskState.Interrupted],
         [TaskState.Review] = [TaskState.Completed, TaskState.Failed, TaskState.Cancelled, TaskState.Queued],
         [TaskState.Paused] = [TaskState.Queued, TaskState.WaitingForDependency, TaskState.Cancelled],
         // Explicit retry / recovery decisions only:
@@ -24,7 +24,10 @@ public static class TaskStateMachine
     public static bool IsTerminal(TaskState s) => s is TaskState.Completed or TaskState.Failed or TaskState.Cancelled or TaskState.Interrupted;
 
     /// <summary>States in which a provider turn is (or may be) live.</summary>
-    public static bool IsActive(TaskState s) => s is TaskState.Running or TaskState.WaitingForApproval or TaskState.WaitingForInput;
+    public static IReadOnlyCollection<TaskState> ActiveStates { get; } = [TaskState.Running, TaskState.WaitingForApproval, TaskState.WaitingForInput];
+
+    /// <summary>Whether <paramref name="s"/> is one of the <see cref="ActiveStates"/>.</summary>
+    public static bool IsActive(TaskState s) => ActiveStates.Contains(s);
 
     public static IReadOnlyDictionary<TaskState, TaskState[]> Transitions => Legal;
 }

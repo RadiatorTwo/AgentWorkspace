@@ -75,7 +75,8 @@ public interface ITaskStore
     Task<IReadOnlyList<TaskRecord>> ListTasksAsync(string workflowId);
     Task<IReadOnlyList<TaskRecord>> ListTasksInStatesAsync(params TaskState[] states);
     /// <summary>Validates legality and persists the transition transactionally. Throws <see cref="IllegalTransitionException"/>.</summary>
-    Task<TaskRecord> TransitionAsync(string taskId, TaskState to, string? reason = null, Func<TaskRecord, TaskRecord>? mutate = null);
+    /// <param name="expectedFrom">States the caller has checked the task to be in; any other current state is refused, even if the transition would be legal.</param>
+    Task<TaskRecord> TransitionAsync(string taskId, TaskState to, string? reason = null, Func<TaskRecord, TaskRecord>? mutate = null, IReadOnlyCollection<TaskState>? expectedFrom = null);
     Task<IReadOnlyList<TaskTransition>> ListTransitionsAsync(string taskId);
 
     Task<TaskAttempt> CreateAttemptAsync(string taskId);

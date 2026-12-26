@@ -24,6 +24,8 @@ public sealed record CommandOutput(string CallId, string Text) : AgentEvent;
 public sealed record ApprovalRequested(string ProviderRequestId, PermissionCategory Category, string ToolName, string Summary, string DetailJson) : AgentEvent;
 public sealed record ApprovalAutoResolved(string ProviderRequestId, PermissionCategory Category, string ToolName, string Summary, ApprovalDecision Decision, string Reason) : AgentEvent;
 public sealed record UsageReported(long InputTokens, long OutputTokens, long CachedInputTokens, decimal? CostUsd, string RawJson) : AgentEvent;
+/// <summary>Scope: the provider's limit bucket (Codex limitId, Claude rateLimitType), "" if none.</summary>
+public sealed record UsageLimitStatus(string Scope, bool Reached, DateTimeOffset? ResetsAt, string RawJson) : AgentEvent;
 public sealed record ProviderError(ProviderErrorKind Kind, string Message) : AgentEvent;
 public sealed record TurnCompleted(TurnOutcome Outcome, string FinalText, string? Error) : AgentEvent;
 /// <summary>Raw provider line kept for diagnostics, already redacted. Stream: stdout | stderr | malformed.</summary>
