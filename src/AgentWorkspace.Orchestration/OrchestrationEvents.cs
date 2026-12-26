@@ -17,6 +17,10 @@ public sealed class OrchestrationOptions
     public bool CloseWorkerSessionsAfterTask { get; set; } = true;
     /// <summary>Budget given to newly created workflows. Budgets stop runaway loops; they are not round limits.</summary>
     public WorkflowBudget DefaultBudget { get; set; } = new();
+    /// <summary>How long a provider counts as blocked by its usage limit when it reports no usable reset time.</summary>
+    public TimeSpan UsageLimitCooldown { get; set; } = TimeSpan.FromMinutes(15);
+    /// <summary>How often one task may be restarted because of a usage limit.</summary>
+    public int MaxUsageLimitRestarts { get; set; } = 5;
 }
 
 public sealed record SessionEventArgs(string SessionId, string? TaskId, AgentEvent Event);

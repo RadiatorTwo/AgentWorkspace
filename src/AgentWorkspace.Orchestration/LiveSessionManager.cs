@@ -15,7 +15,7 @@ namespace AgentWorkspace.Orchestration;
 /// and publishes normalized events. Contains no scheduling logic.
 /// </summary>
 public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStore sessions, IApprovalStore approvals, ITaskStore tasks,
-    OrchestrationEvents events, INotificationSink notify, IClock clock, ILogger<LiveSessionManager> logger) : IAsyncDisposable
+    OrchestrationEvents events, INotificationSink notify, IClock clock, ProviderLimitTracker limits, ILogger<LiveSessionManager> logger) : IAsyncDisposable
 {
     private sealed class Live(IAgentSession session, string providerId, string agentName)
     {
@@ -64,12 +64,21 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
         if (resolved.Warning != null) notify.Notify(NotificationSeverity.Warning, "Model not in provider list", resolved.Warning, agent.Name);
         var roots = project.AllDirectories.ToList();
         var cwd = roots[0];
-        var session = await provider.StartSessionAsync(new SessionOptions
+        IAgentSession session;
+        try
         {
-            LocalSessionId = record.Id, WorkingDirectory = cwd, AdditionalDirectories = roots.Skip(1).ToList(), Model = resolved.Model, Effort = resolved.Effort,
-            RolePrompt = Prompts.RolePrompt(agent, project, coordinator), Permissions = agent.Permissions, OrchestratorMcp = mcp,
-            ResumeProviderSessionId = record.ProviderSessionId, IdleTimeout = idleTimeout,
-        }, ct).ConfigureAwait(false);
+            session = await provider.StartSessionAsync(new SessionOptions
+            {
+                LocalSessionId = record.Id, WorkingDirectory = cwd, AdditionalDirectories = roots.Skip(1).ToList(), Model = resolved.Model, Effort = resolved.Effort,
+                RolePrompt = Prompts.RolePrompt(agent, project, coordinator), Permissions = agent.Permissions, OrchestratorMcp = mcp,
+                ResumeProviderSessionId = record.ProviderSessionId, IdleTimeout = idleTimeout,
+            }, ct).ConfigureAwait(false);
+        }
+        catch (ProviderException ex) when (ex.Kind == ProviderErrorKind.UsageLimit)
+        {
+            limits.ReportLimitError(provider.Id);
+            throw;
+        }
         var live = new Live(session, provider.Id, agent.Name);
         if (!_live.TryAdd(record.Id, live)) { await session.DisposeAsync().ConfigureAwait(false); return _live[record.Id].Session; }
         if (session.ProviderSessionId is { } psid) await sessions.SetProviderSessionIdAsync(record.Id, psid).ConfigureAwait(false);
@@ -121,7 +130,11 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
             case ToolCallStarted t:
                 await AppendAsync(sessionId, MessageRole.Tool, "tool_call", t.ToolName, JsonSerializer.Serialize(new { call_id = t.CallId, input = Prompts.Clip(t.InputJson, 4000) })).ConfigureAwait(false);
                 break;
+            case UsageLimitStatus s:
+                limits.Report(live.ProviderId, s);
+                break;
             case ProviderError pe:
+                if (pe.Kind == ProviderErrorKind.UsageLimit) limits.ReportLimitError(live.ProviderId);
                 await AppendAsync(sessionId, MessageRole.System, "error", pe.Message).ConfigureAwait(false);
                 notify.Notify(NotificationSeverity.Error, $"{live.AgentName}: {pe.Kind}", pe.Message, live.ProviderId);
                 break;
