@@ -275,6 +275,33 @@ public class FallbackSchedulerTests
     }
 
     [Fact]
+    public async Task Retry_returns_to_the_primary_once_it_is_free_again()
+    {
+        await using var h = await TestHost.StartAsync();
+        h.Worker2.Handler = (_, _, _) => Fail();
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2")] });
+        Block(h, "mockw", TimeSpan.FromHours(1));
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = await DelegateAsync(h, token, "dev", "A");
+        var first = await h.WaitForStateAsync(id, TaskState.Failed);
+        await IdleAsync(h);
+        Assert.Equal("mockw2", await ProviderOfAsync(h, first));
+        Unblock(h, "mockw");
+        await h.Scheduler.RetryAsync(id, null, userDecision: true);
+        var second = await h.WaitForStateAsync(id, TaskState.Completed);
+        Assert.Equal("mockw", await ProviderOfAsync(h, second));
+        Assert.NotEqual(first.WorkerSessionId, second.WorkerSessionId);
+        Assert.Null(Assert.Single(h.Worker.Sessions).Options.ResumeProviderSessionId);
+        Assert.Equal(1, h.Worker2.TurnCount);
+
+        static async IAsyncEnumerable<AgentEvent> Fail()
+        {
+            await Task.Yield();
+            yield return new TurnCompleted(TurnOutcome.Failed, "", "broken");
+        }
+    }
+
+    [Fact]
     public void FormatUntil_includes_the_day_when_not_today()
     {
         static DateTimeOffset Local(int day, int hour, int minute) => new(new DateTime(2026, 6, day, hour, minute, 0, DateTimeKind.Local));

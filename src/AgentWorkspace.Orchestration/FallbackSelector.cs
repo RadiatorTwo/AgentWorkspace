@@ -8,7 +8,7 @@ public sealed record EntryChoice
 {
     /// <summary>Null when no entry of the chain is usable right now.</summary>
     public AgentFallback? Entry { get; init; }
-    /// <summary>The task's existing session is continued: its provider was usable and therefore chosen first.</summary>
+    /// <summary>The task's existing session belongs to the chosen provider and can be continued.</summary>
     public bool ReusesSession { get; init; }
     /// <summary>Entries passed over only because of a usage limit, one per provider.</summary>
     public IReadOnlyList<(string ProviderId, DateTimeOffset Until)> Blocked { get; init; } = [];
@@ -18,19 +18,17 @@ public sealed record EntryChoice
     public string? PrimaryProblem { get; init; }
 }
 
-/// <summary>
-/// Picks the provider entry a task runs on: the agent's own provider first, then its fallbacks in order. A task that already has a session
-/// stays on that session's provider while it is usable, because the session holds the context the task depends on.
-/// </summary>
+/// <summary>Picks the provider entry a task runs on: the agent's own provider first, then its fallbacks in order.</summary>
 public static class FallbackSelector
 {
-    public static EntryChoice Choose(AgentDefinition agent, AgentSessionRecord? existingSession, IProviderRegistry providers, ProviderLimitTracker limits)
+    /// <param name="preferSessionProvider">Stay on the existing session's provider while it is usable, whatever its place in the chain: for a task that depends on what the session knows.</param>
+    public static EntryChoice Choose(AgentDefinition agent, AgentSessionRecord? existingSession, bool preferSessionProvider, IProviderRegistry providers, ProviderLimitTracker limits)
     {
         var blocked = new List<(string ProviderId, DateTimeOffset Until)>();
         var skipped = new List<(string ProviderId, string Problem)>();
         var primary = new AgentFallback(agent.ProviderId, agent.Model, agent.Effort);
         string? primaryProblem = null;
-        if (existingSession != null)
+        if (preferSessionProvider && existingSession != null)
         {
             // The provider may have left the chain since; the session then keeps the model and effort it ran with.
             var own = agent.Fallbacks.Prepend(primary).FirstOrDefault(e => SameProvider(e.ProviderId, existingSession.ProviderId))
@@ -51,7 +49,7 @@ public static class FallbackSelector
             }
             else
             {
-                return new EntryChoice { Entry = entry, Blocked = blocked, Skipped = skipped, PrimaryProblem = primaryProblem };
+                return new EntryChoice { Entry = entry, ReusesSession = existingSession != null && SameProvider(existingSession.ProviderId, entry.ProviderId), Blocked = blocked, Skipped = skipped, PrimaryProblem = primaryProblem };
             }
         }
         return new EntryChoice { Blocked = blocked, Skipped = skipped, PrimaryProblem = primaryProblem };

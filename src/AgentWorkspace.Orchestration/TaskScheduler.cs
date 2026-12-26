@@ -148,7 +148,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 continue;
             }
             var session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
-            var choice = FallbackSelector.Choose(agent, session, providers, limits);
+            var choice = FallbackSelector.Choose(agent, session, preferSessionProvider: t.ContinuesTaskId != null, providers, limits);
             foreach (var (providerId, problem) in choice.Skipped)
                 logger.LogWarning("Task {Task}: skipped provider {Provider} of agent {Agent}: {Problem}", t.Id, providerId, agent.Id, problem);
             if (choice.Entry is not { } chosen)
