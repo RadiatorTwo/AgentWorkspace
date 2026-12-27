@@ -68,6 +68,12 @@ public class OpenCodePolicyTests
     [InlineData("fetch", "webfetch", "", PermissionCategory.Network, PermissionLevel.Deny)]
     [InlineData("other", "websearch", "", PermissionCategory.Network, PermissionLevel.Deny)]
     [InlineData("other", "fastsh_run", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("search", "context7_resolve_library_id", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("read", "files_read", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("execute", "box_shell", "dotnet test", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("read", "write", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("think", "subagent", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("other", "external_directory", "", PermissionCategory.ExternalDirectories, PermissionLevel.Ask)]
     public void Classify_under_the_writer_policy(string kind, string tool, string command, PermissionCategory c, PermissionLevel l)
     {
         var d = Classify(PermissionPolicy.Writer, kind, tool, command);
@@ -107,6 +113,30 @@ public class OpenCodePolicyTests
     {
         var d = Classify(new() { Write = PermissionLevel.Allow, Commands = PermissionLevel.Allow, Network = PermissionLevel.Allow }, "other", "fastsh_run");
         Assert.Equal((PermissionLevel.Deny, "unrecognised tool fastsh_run"), (d.Level, d.Reason));
+    }
+
+    [Theory]
+    [InlineData("todowrite")]
+    [InlineData("question")]
+    [InlineData("skill")]
+    public void Classify_harmless_built_in_tools_follow_the_read_level(string tool)
+    {
+        var d = OpenCodePolicy.Classify(PermissionPolicy.ReadOnly, "other", tool, "", [], [@"C:\work"], null);
+        Assert.Equal((PermissionCategory.Read, PermissionLevel.Allow), (d.Category, d.Level));
+    }
+
+    [Fact]
+    public void Describe_claims_a_policy_entry_only_where_one_exists()
+    {
+        var items = OpenCodePolicy.Describe(PermissionPolicy.ReadOnly with { ExternalDirectories = PermissionLevel.Deny, Delegation = PermissionLevel.Deny }).Items;
+        foreach (var c in new[] { PermissionCategory.ExternalDirectories, PermissionCategory.Delegation })
+        {
+            var item = items.Single(i => i.Category == c);
+            Assert.Equal((PermissionLevel.Deny, EnforcementKind.ApprovalGated), (item.Effective, item.Enforcement));
+            Assert.DoesNotContain("policy entry", item.Mechanism);
+            Assert.Contains("host rejects the request", item.Mechanism);
+        }
+        Assert.Contains("policy entry", items.Single(i => i.Category == PermissionCategory.Write).Mechanism);
     }
 
     [Fact]

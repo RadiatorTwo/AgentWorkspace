@@ -6,13 +6,33 @@ namespace AgentWorkspace.Providers.OpenCode;
 /// <summary>Maps the permission policy onto OpenCode policy entries and classifies its permission requests.</summary>
 public static class OpenCodePolicy
 {
+    /// <summary>
+    /// OpenCode's own tools and the request kind it reports for each, read from the 2.6.7 binary. Any other name (MCP servers, plugins) is rejected:
+    /// a server chooses its own tool names, and OpenCode maps some of those to harmless-looking kinds.
+    /// "subagent" is left out on purpose: child sessions use their own agent's rules, which allow shell without asking.
+    /// </summary>
+    private static readonly Dictionary<string, string> BuiltInTools = new(StringComparer.Ordinal)
+    {
+        ["shell"] = "execute",
+        ["read"] = "read", ["glob"] = "search", ["grep"] = "search",
+        ["edit"] = "edit", ["write"] = "edit", ["patch"] = "edit",
+        ["webfetch"] = "fetch", ["websearch"] = "other",
+        // No effect outside the session. Classified as reads, because a rejected request ends the whole turn.
+        ["todowrite"] = "other", ["question"] = "other", ["skill"] = "other",
+    };
+
     public static EffectivePolicy Describe(PermissionPolicy p)
     {
         const string denied = "OpenCode policy entry denies the tool; the host also rejects the request.";
+        const string hostOnly = "The host rejects the request; OpenCode itself has no rule for this category.";
         const string gated = "OpenCode asks the host before every action; the host answers from this policy. A project opencode.json that redefines the build agent's permissions may weaken this.";
         EffectivePermission Item(PermissionCategory c) => p.Get(c) == PermissionLevel.Deny
             ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.Enforced, denied)
             : new(c, p.Get(c), p.Get(c), EnforcementKind.ApprovalGated, gated);
+        // DeniedResources has no entry for these categories.
+        EffectivePermission HostItem(PermissionCategory c) => p.Get(c) == PermissionLevel.Deny
+            ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.ApprovalGated, hostOnly)
+            : Item(c);
         EffectivePermission Git(PermissionCategory c) => p.Commands == PermissionLevel.Deny
             ? new(c, p.Get(c), PermissionLevel.Deny, EnforcementKind.Enforced, denied)
             : new(c, p.Get(c), PermissionPolicy.Min(p.Get(c), p.Commands), EnforcementKind.Advisory, "Pattern match on the command. Not a security boundary.");
@@ -22,10 +42,10 @@ public static class OpenCodePolicy
             Item(PermissionCategory.Write),
             Item(PermissionCategory.Commands),
             Item(PermissionCategory.Network),
-            Item(PermissionCategory.ExternalDirectories),
+            HostItem(PermissionCategory.ExternalDirectories),
             Git(PermissionCategory.GitCommit),
             Git(PermissionCategory.GitPush),
-            Item(PermissionCategory.Delegation),
+            HostItem(PermissionCategory.Delegation),
         ]);
     }
 
@@ -41,6 +61,10 @@ public static class OpenCodePolicy
     {
         if (orchestratorMcpName != null && toolName.StartsWith(orchestratorMcpName + "_", StringComparison.Ordinal))
             return new(PermissionCategory.Delegation, p.Delegation, "orchestrator tool");
+        if (toolName == "external_directory")
+            return new(PermissionCategory.ExternalDirectories, p.ExternalDirectories, "access outside the session directories");
+        if (!BuiltInTools.TryGetValue(toolName, out var expectedKind) || kind != expectedKind)
+            return new(PermissionCategory.Commands, PermissionLevel.Deny, $"unrecognised tool {toolName}");
         if (kind == "execute")
         {
             if (GitCommandPatterns.Push().IsMatch(command)) return new(PermissionCategory.GitPush, PermissionPolicy.Min(p.Commands, p.GitPush), "git push");
@@ -50,9 +74,9 @@ public static class OpenCodePolicy
         var decision = kind switch
         {
             "read" or "search" => new Decision(PermissionCategory.Read, p.Read, "file read"),
-            "edit" or "delete" or "move" => new Decision(PermissionCategory.Write, p.Write, "file write"),
+            "edit" => new Decision(PermissionCategory.Write, p.Write, "file write"),
             _ when kind == "fetch" || toolName == "websearch" => new Decision(PermissionCategory.Network, p.Network, "network access"),
-            _ => new Decision(PermissionCategory.Commands, PermissionLevel.Deny, $"unrecognised tool {toolName}"),
+            _ => new Decision(PermissionCategory.Read, p.Read, "session-internal tool"),
         };
         return paths.All(path => IsInside(sessionDirectories, path))
             ? decision
