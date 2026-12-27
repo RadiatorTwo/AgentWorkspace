@@ -681,8 +681,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             var status = await provider.GetStatusAsync(_closed.Token);
             failed = status.Error != null;
             result = status.Error ?? status.AuthDescription ?? "";
-            // Without an executable or a readable key the endpoint cannot be used at all, whatever was typed.
-            if (failed && endpoint.Models.Count > 0 && status.ExecutableFound && provider is not UnusableEndpointProvider)
+            // Only OpenCode's answer without models is about the server ("not authenticated"). Without a readable key, or when OpenCode itself fails, the typed models cannot be used either.
+            if (failed && endpoint.Models.Count > 0 && status is { ExecutableFound: true, Authenticated: false } && provider is not UnusableEndpointProvider)
                 result = $"Server did not list models: {result.TrimEnd('.')}. The {endpoint.Models.Count} typed models are used unverified.";
         }
         catch (OperationCanceledException) { return; }

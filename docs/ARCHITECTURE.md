@@ -37,7 +37,7 @@ WorkflowEngine ── one continuation message with batched results ──► Co
 | `AgentWorkspace.Persistence` | SQLite database, migrations, stores | Core |
 | `AgentWorkspace.Providers.Claude` | Claude Code adapter (stream-JSON control protocol) | Core, Infrastructure |
 | `AgentWorkspace.Providers.Codex` | Codex adapter (app-server JSON-RPC) | Core, Infrastructure |
-| `AgentWorkspace.Providers.OpenCode` | OpenCode adapter (Agent Client Protocol), also runs custom OpenAI-compatible endpoints | Core, Infrastructure |
+| `AgentWorkspace.Providers.OpenCode` | OpenCode adapter (Agent Client Protocol), also runs custom OpenAI-compatible endpoints | Core, Infrastructure, Mcp (tool names) |
 | `AgentWorkspace.Mcp` | loopback MCP server, tool contracts, schema validation | Core |
 | `AgentWorkspace.Orchestration` | scheduler, workflow engine, tool handler, live sessions, prompts, default team, import/export | Core, Infrastructure, Mcp |
 | `AgentWorkspace.Desktop` | Avalonia shell: views, view models, Markdown renderer, notification service, settings | all of the above |

@@ -507,7 +507,7 @@ public sealed partial class MainViewModel : ObservableObject
                     parts.Add($"{p.DisplayName}: {(st.ExecutableFound ? "not available" : "not found")}");
                     if (await IsNeededAsync(p.Id)) _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id);
                 }
-                else if (st.Authenticated == false) { parts.Add($"{p.DisplayName}: not logged in"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not logged in", (st.Error ?? "") + " Log in with the provider's own CLI; this application stores no credentials.", p.Id); }
+                else if (st.Authenticated == false) { parts.Add($"{p.DisplayName}: not logged in"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not logged in", (st.Error ?? "") + " Log in with the provider's own CLI.", p.Id); }
                 else parts.Add($"{p.DisplayName} {st.Version}".Trim() + (st.Authenticated == true ? " ✓" : " (login not verified)"));
             }
             catch (Exception ex) { parts.Add($"{p.DisplayName}: error"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} status check failed", ex.Message, p.Id); }

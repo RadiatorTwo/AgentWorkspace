@@ -16,7 +16,8 @@ public sealed record FakeAnswer(string Text = "", string Tool = "", JsonObject? 
 public sealed class FakeOpenAiEndpoint : IAsyncDisposable
 {
     public const string Key = "test-key-0123456789";
-    public const int PromptTokens = 123, CompletionTokens = 45;
+    /// <summary>The cached tokens are part of the prompt tokens.</summary>
+    public const int PromptTokens = 123, CachedTokens = 23, CompletionTokens = 45;
     public static readonly string[] Models = ["fake-small", "fake-large"];
 
     private readonly CancellationTokenSource _cts = new();
@@ -143,7 +144,7 @@ public sealed class FakeOpenAiEndpoint : IAsyncDisposable
         await SendAsync(new JsonObject
         {
             ["id"] = "chatcmpl-1", ["object"] = "chat.completion.chunk", ["created"] = 1, ["model"] = model, ["choices"] = new JsonArray(),
-            ["usage"] = new JsonObject { ["prompt_tokens"] = PromptTokens, ["completion_tokens"] = CompletionTokens, ["total_tokens"] = PromptTokens + CompletionTokens },
+            ["usage"] = new JsonObject { ["prompt_tokens"] = PromptTokens, ["completion_tokens"] = CompletionTokens, ["total_tokens"] = PromptTokens + CompletionTokens, ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = CachedTokens } },
         }.ToJsonString());
         await SendAsync("[DONE]");
     }

@@ -169,6 +169,9 @@ left out to keep process ownership and recovery identical to the other adapters.
 Out of the box OpenCode's `build` agent runs shell commands and writes files without asking (verified). The generated
 config therefore does two things per session:
 
+> Superseded: the build agent now has an allowlist (everything else is denied), and the project's OpenCode configuration is not loaded at all.
+> See "OpenCode adapter" in [docs/PROVIDERS.md](../../PROVIDERS.md).
+
 - `agents.build.permissions` is set to one rule, ask for every action and resource. Agent rules are applied last, so
   this wins over an allow-all rule in the project's `opencode.json` (verified). A plain top-level `permissions` rule
   does not (verified: the project rule won).
@@ -198,6 +201,9 @@ a denial. The adapter reports the denial as the reason the turn ended, not as a 
 
 Unrecognised tools include the user's own MCP servers from their global OpenCode config, which load into these
 sessions. They are rejected, which matches the Codex adapter disabling user MCP servers.
+
+> Superseded: the residual gap named below is closed, because the project's OpenCode configuration is not loaded. What remains is listed in
+> "Generated config" and "Permission enforcement (OpenCode)" in [docs/PROVIDERS.md](../../PROVIDERS.md).
 
 `DescribeEffectivePolicy` reports denied categories as `Enforced` (policy entry plus host rejection) and the rest as
 `ApprovalGated`. Residual gap, stated in the mechanism text and in `docs/PROVIDERS.md`: a project `opencode.json` that

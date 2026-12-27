@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Permissions;
+using AgentWorkspace.Mcp;
 using AgentWorkspace.Providers.OpenCode;
 
 namespace AgentWorkspace.Tests;
@@ -90,6 +91,53 @@ public class OpenCodePolicyTests
         Assert.Equal((c, l), (d.Category, d.Level));
     }
 
+    [Theory]
+    [InlineData(PermissionLevel.Allow, PermissionLevel.Allow, PermissionCategory.GitPush, PermissionLevel.Allow)]
+    [InlineData(PermissionLevel.Ask, PermissionLevel.Allow, PermissionCategory.GitCommit, PermissionLevel.Ask)]
+    [InlineData(PermissionLevel.Deny, PermissionLevel.Allow, PermissionCategory.GitCommit, PermissionLevel.Deny)]
+    [InlineData(PermissionLevel.Allow, PermissionLevel.Deny, PermissionCategory.GitPush, PermissionLevel.Deny)]
+    [InlineData(PermissionLevel.Deny, PermissionLevel.Ask, PermissionCategory.GitCommit, PermissionLevel.Deny)]
+    public void Classify_a_command_that_commits_and_pushes_by_the_stricter_level(PermissionLevel commit, PermissionLevel push, PermissionCategory c, PermissionLevel l)
+    {
+        var policy = PermissionPolicy.Writer with { Commands = PermissionLevel.Allow, GitCommit = commit, GitPush = push };
+        foreach (var command in new[] { "git commit -am x && git push", "git push; git commit -am x" })
+        {
+            var d = Classify(policy, "execute", "shell", command);
+            Assert.Equal((c, l), (d.Category, d.Level));
+            // An "always allow" for only one of the two must not cover both.
+            Assert.DoesNotContain(d.GrantKey, new[] { Classify(policy, "execute", "shell", "git push").GrantKey, Classify(policy, "execute", "shell", "git commit -m x").GrantKey });
+        }
+        Assert.Equal(PermissionLevel.Ask, Classify(policy with { Commands = PermissionLevel.Ask, GitCommit = PermissionLevel.Allow, GitPush = PermissionLevel.Allow }, "execute", "shell", "git commit -am x && git push").Level);
+    }
+
+    [Theory]
+    [InlineData("orchestrator_extra_run")]
+    [InlineData("orchestrator_extra")]
+    [InlineData("orchestrator_")]
+    [InlineData("orchestrator_create_task_x")]
+    [InlineData("Orchestrator_create_task")]
+    [InlineData("create_task")]
+    public void Classify_only_the_orchestrators_own_tools_as_delegation(string tool)
+    {
+        Assert.Equal((PermissionCategory.Commands, PermissionLevel.Deny), (Classify(PermissionPolicy.Coordinator, "other", tool).Category, Classify(PermissionPolicy.Coordinator, "other", tool).Level));
+        Assert.All(OrchestratorTools.All, t => Assert.Equal((PermissionCategory.Delegation, PermissionLevel.Allow), (Classify(PermissionPolicy.Coordinator, "other", "orchestrator_" + t.Name).Category, Classify(PermissionPolicy.Coordinator, "other", "orchestrator_" + t.Name).Level)));
+    }
+
+    [Theory]
+    [InlineData("edit", "write")]
+    [InlineData("read", "read")]
+    public void Always_allow_for_an_outside_path_and_for_an_unknown_one_are_separate(string kind, string tool)
+    {
+        OpenCodePolicy.Decision Of(params string[] paths) => OpenCodePolicy.Classify(PermissionPolicy.Writer, kind, tool, "", paths, [@"C:\work"], null);
+        var outside = Of(@"C:\other\a.txt");
+        foreach (var unknown in new[] { Of(), Of(""), Of(@"C:\other\a.txt", "") })
+        {
+            Assert.Equal((PermissionCategory.ExternalDirectories, PermissionLevel.Ask), (unknown.Category, unknown.Level));
+            Assert.NotEqual(outside.GrantKey, unknown.GrantKey);
+            Assert.Contains("without a known path", unknown.Reason);
+        }
+    }
+
     [Fact]
     public void Classify_external_path_and_delegation()
     {
@@ -161,6 +209,8 @@ public class OpenCodePolicyTests
             Assert.Contains("host rejects the request", item.Mechanism);
         }
         Assert.Contains("policy entry", items.Single(i => i.Category == PermissionCategory.Write).Mechanism);
+        Assert.Contains("a shell command is classified as Commands, whatever paths it touches", items.Single(i => i.Category == PermissionCategory.ExternalDirectories).Mechanism);
+        Assert.DoesNotContain("shell", items.Single(i => i.Category == PermissionCategory.Delegation).Mechanism);
     }
 
     [Fact]

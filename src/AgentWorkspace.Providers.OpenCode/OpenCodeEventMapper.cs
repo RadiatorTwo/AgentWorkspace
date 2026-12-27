@@ -93,7 +93,7 @@ public static class OpenCodeEventMapper
         foreach (var (id, text) in s.Messages) yield return new MessageCompleted(id, text.ToString());
         var usage = Prop(result, "usage");
         if (usage.ValueKind == JsonValueKind.Object)
-            yield return new UsageReported(Long(usage, "inputTokens"), Long(usage, "outputTokens"), 0, s.TurnCostUsd, usage.GetRawText());
+            yield return new UsageReported(Long(usage, "inputTokens"), Long(usage, "outputTokens"), Long(usage, "cachedReadTokens"), s.TurnCostUsd, usage.GetRawText());
         var (outcome, error) = Str(result, "stopReason") switch
         {
             "end_turn" => (TurnOutcome.Completed, (string?)null),
@@ -104,6 +104,15 @@ public static class OpenCodeEventMapper
         var final = s.LastAgentMessage;
         s.EndTurn();
         yield return new TurnCompleted(outcome, final, error);
+    }
+
+    /// <summary>Ends a turn the user interrupted and OpenCode answered with an error. The error is a consequence of the interrupt, not a failure of the provider.</summary>
+    public static IEnumerable<AgentEvent> MapInterrupted(OpenCodeMapperState s)
+    {
+        foreach (var (id, text) in s.Messages) yield return new MessageCompleted(id, text.ToString());
+        var final = s.LastAgentMessage;
+        s.EndTurn();
+        yield return new TurnCompleted(TurnOutcome.Interrupted, final, "Interrupted.");
     }
 
     /// <summary>Maps an error answer to <c>session/prompt</c>, which ends the turn.</summary>

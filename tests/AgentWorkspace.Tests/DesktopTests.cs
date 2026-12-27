@@ -15,6 +15,7 @@ using AgentWorkspace.Desktop.ViewModels;
 using AgentWorkspace.Desktop.Views;
 using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
+using AgentWorkspace.Providers.OpenCode;
 using AgentWorkspace.Tests.Support;
 using Avalonia;
 using Avalonia.Controls;
@@ -961,6 +962,41 @@ public class DesktopTests(HeadlessFixture ui)
         window.Close();
     });
 
+    [Theory]
+    [InlineData("crash", "OpenCode exited")]
+    [InlineData("old", "OpenCode reports version '2.6.6'")]
+    [InlineData("config", "Could not write the OpenCode configuration")]
+    [InlineData("version", "opencode --version failed")]
+    public Task Test_reports_a_failure_of_opencode_itself_although_models_are_typed(string failure, string reason) => ui.Run(async () =>
+    {
+        Assert.SkipWhen(failure == "version" && !OperatingSystem.IsWindows(), "Uses a batch file as the OpenCode executable.");
+        ILineTransport Start(ProcessHostOptions _)
+        {
+            return new FakeTransport
+            {
+                OnWrite = (line, t) =>
+                {
+                    if (failure == "crash") t.Exit(1);
+                    else t.Out("""{"jsonrpc":"2.0","id":ID,"result":{"agentInfo":{"version":"2.6.6"}}}""".Replace("ID", JsonNode.Parse(line)!["id"]!.ToJsonString()));
+                },
+            };
+        }
+        await using var shell = await StartAsync(show: false, s => s.AddSingleton<LineTransportFactory>(Start));
+        using var settings = await OpenSettingsAsync(shell);
+        settings.OpenCodePath = "dotnet";
+        var options = shell.Sp.GetRequiredService<OpenCodeProviderOptions>();
+        var directory = TestHost.NewDir("opencode-failure");
+        if (failure == "config") { options.ConfigDirectory = Path.Combine(directory, "file"); await File.WriteAllTextAsync(options.ConfigDirectory, "a file where the directory belongs"); }
+        if (failure == "version") { settings.OpenCodePath = Path.Combine(directory, "opencode.cmd"); await File.WriteAllTextAsync(settings.OpenCodePath, "@exit /b 1\r\n"); }
+        var row = AddEndpoint(settings);
+        row.ModelsText = "typed-1, typed-2";
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+
+        Assert.StartsWith(reason, row.TestResult);
+        Assert.DoesNotContain("Server did not list models", row.TestResult);
+        Assert.True(row.TestFailed);
+    });
+
     [Fact]
     public Task Test_uses_the_entered_opencode_path() => ui.Run(async () =>
     {
@@ -1143,7 +1179,7 @@ public class DesktopTests(HeadlessFixture ui)
         await HeadlessFixture.Until(() => Notes("opencode").Count == 1 && Notes("codex").Count == 1 && Notes("custom_box").Count == 1 && Notes("custom_crashed").Count == 1, what: "warnings");
         Assert.Equal("No models from http://box/v1.", Notes("custom_box")[0].Detail);
         Assert.Equal("OpenCode did not answer 'session/new' within 60s.", Notes("custom_crashed")[0].Detail);
-        Assert.Contains("Log in with the provider's own CLI", Notes("codex")[0].Detail);
+        Assert.Equal("No login. Log in with the provider's own CLI.", Notes("codex")[0].Detail);
 
         List<NotificationItem> Notes(string source) => shell.S.Notifications.Center.Where(n => n.Source == source).ToList();
     });

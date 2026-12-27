@@ -43,6 +43,14 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
+    public void Cached_tokens_are_reported()
+    {
+        var ev = OpenCodeEventMapper.MapPromptResult(J("""{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":45,"totalTokens":168,"cachedReadTokens":23}}"""), new OpenCodeMapperState());
+        var usage = Assert.Single(ev.OfType<UsageReported>());
+        Assert.Equal((100, 45, 23), (usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens));
+    }
+
+    [Fact]
     public void Each_message_is_completed_once_and_the_last_one_is_the_final_text()
     {
         var s = new OpenCodeMapperState();
@@ -219,6 +227,10 @@ public class OpenCodeAdapterTests
     [InlineData("""{"code":-32000,"message":"Authentication required","data":{}}""", -32000, "Authentication required")]
     [InlineData("""{"code":-32603,"message":"Internal error"}""", -32603, "Internal error")]
     [InlineData("\"broken\"", 0, "\"broken\"")]
+    // An unpaired surrogate cannot be read as text.
+    [InlineData("""{"code":-32603,"message":"bad \ud800"}""", -32603, """{"code":-32603,"message":"bad \ud800"}""")]
+    [InlineData("""{"code":-32603,"message":"bad data","data":{"errorName":"\udc00","status":"x"}}""", -32603, "bad data")]
+    [InlineData("""{"code":-32603,"message":"bad name","mess\ud800":1}""", -32603, """{"code":-32603,"message":"bad name","mess\ud800":1}""")]
     public async Task Rpc_error_without_data_still_ends_the_request(string error, int code, string message)
     {
         var t = new FakeTransport { OnWrite = (_, tr) => tr.Out($"{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{error}}}") };
@@ -467,6 +479,37 @@ public class OpenCodeAdapterTests
         Assert.NotEqual(files[0], files[1]);
         await first.DisposeAsync();
         Assert.Equal([files[1]], Directory.GetFiles(configs));
+    }
+
+    [Fact]
+    public async Task Session_does_not_start_without_its_config_file()
+    {
+        // OpenCode goes on without the file and then runs tools without asking.
+        var server = new FakeOpenCode();
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(server, onStart: o => File.Delete(o.Environment["OPENCODE_CONFIG"]!)).StartSessionAsync(Opts(), TestContext.Current.CancellationToken));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex.Kind);
+        Assert.Contains("configuration file", ex.Message);
+        Assert.True(server.Transport.HasExited);
+    }
+
+    [Fact]
+    public async Task Session_whose_config_file_disappears_runs_no_further_turn()
+    {
+        // OpenCode watches the file and drops the rules with it.
+        var file = "";
+        var server = new FakeOpenCode();
+        await using var s = await Provider(server, onStart: o => file = o.Environment["OPENCODE_CONFIG"]!).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+        File.Delete(file);
+        for (var turn = 0; turn < 2; turn++)
+        {
+            var ev = await RunAsync(s);
+            Assert.Equal([typeof(ProviderError), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+            Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ((ProviderError)ev[0]).Kind);
+            Assert.Contains("configuration file", ((ProviderError)ev[0]).Message);
+        }
+        Assert.Single(server.Sent("session/prompt"));
+        Assert.True(SpinWait.SpinUntil(() => server.Transport.Killed, TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
@@ -1098,6 +1141,101 @@ public class OpenCodeAdapterTests
         // The interrupt belongs to that turn only.
         server.OnPrompt = (id, o) => o.Result(id, """{"stopReason":"end_turn"}""");
         Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Interrupted_prompt_that_is_answered_with_an_error_is_still_interrupted()
+    {
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (_, o) => { o.Update("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"so far"}}"""); o.Transport.Out(Request(0)); },
+            OnCancel = o => o.Error(o.PromptId, """{"code":-32603,"message":"Transport error","data":{"errorName":"provider.transport"}}"""),
+        };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested) await s.InterruptAsync(); });
+        // An error of the kind Unreachable would block the provider.
+        Assert.Empty(ev.OfType<ProviderError>());
+        Assert.Equal("so far", Assert.Single(ev.OfType<MessageCompleted>()).Text);
+        var done = Assert.IsType<TurnCompleted>(ev[^1]);
+        Assert.Equal((TurnOutcome.Interrupted, "so far", "Interrupted."), (done.Outcome, done.FinalText, done.Error));
+
+        // The next turn's error is one again.
+        server.OnPrompt = (id, o) => o.Error(id, """{"code":-32603,"message":"Transport error","data":{"errorName":"provider.transport"}}""");
+        Assert.Equal(ProviderErrorKind.Unreachable, Assert.Single((await RunAsync(s)).OfType<ProviderError>()).Kind);
+    }
+
+    [Fact]
+    public async Task Allowed_request_after_an_interrupt_is_cancelled()
+    {
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (_, o) => o.Update("""{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"x"}}"""),
+            OnCancel = o => o.Transport.Out(Request(0)),
+            OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}"""),
+        };
+        await using var s = await Provider(server).StartSessionAsync(Opts(PermissionPolicy.Writer with { Commands = PermissionLevel.Allow }), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e => { if (e is TextDelta) await s.InterruptAsync(); });
+        Assert.Equal(["cancelled"], server.Answers());
+        Assert.DoesNotContain(ev.OfType<ApprovalAutoResolved>(), a => a.Decision == ApprovalDecision.Allow);
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Allowed_request_outside_a_turn_is_cancelled()
+    {
+        var server = new FakeOpenCode();
+        await using var s = await Provider(server).StartSessionAsync(Opts(PermissionPolicy.Writer with { Commands = PermissionLevel.Allow }), TestContext.Current.CancellationToken);
+        server.Transport.Out(Request(0));
+        Assert.True(SpinWait.SpinUntil(() => server.Answers().Count == 1, TimeSpan.FromSeconds(10)));
+        await RunAsync(s);
+        server.Transport.Out(Request(1));
+        Assert.True(SpinWait.SpinUntil(() => server.Answers().Count == 2, TimeSpan.FromSeconds(10)));
+        Assert.Equal(["cancelled", "cancelled"], server.Answers());
+    }
+
+    [Fact]
+    public async Task Key_is_redacted_in_every_field_the_agent_can_fill()
+    {
+        var file = Path.Combine(Dir, Key + ".txt");
+        var server = new FakeOpenCode();
+        server.OnPrompt = (id, o) =>
+        {
+            var update = new JsonObject
+            {
+                ["sessionUpdate"] = "tool_call_update", ["toolCallId"] = "c", ["name"] = "tool_" + Key, ["kind"] = "edit", ["status"] = "completed", ["locations"] = new JsonArray(new JsonObject { ["path"] = file }),
+            };
+            o.Update(update.ToJsonString());
+            // An unknown tool is denied with its name in the reason, a shell command is asked.
+            o.Transport.Out(Request(0, p => p["toolCall"]!["name"] = "tool_" + Key));
+            o.Transport.Out("""{"jsonrpc":"2.0","id":9,"method":"x/KEY","params":{}}""".Replace("KEY", Key));
+            o.Result(id, """{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"_meta":{"note":"KEY"}}}""".Replace("KEY", Key));
+        };
+        await using var s = await Provider(server, Endpoint).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        Assert.Equal("tool_[REDACTED]", Assert.Single(ev.OfType<ToolCallStarted>()).ToolName);
+        Assert.Equal("tool_[REDACTED]", Assert.Single(ev.OfType<ToolCallCompleted>()).ToolName);
+        Assert.EndsWith("[REDACTED].txt", Assert.Single(ev.OfType<FileOperationObserved>()).Path);
+        var denied = Assert.Single(ev.OfType<ApprovalAutoResolved>());
+        Assert.Equal(("tool_[REDACTED]", "policy denies unrecognised tool tool_[REDACTED]"), (denied.ToolName, denied.Reason));
+        Assert.Contains("[REDACTED]", Assert.Single(ev.OfType<UsageReported>()).RawJson);
+        Assert.Contains(ev.OfType<RawDiagnostic>(), d => d.Line.Contains("declined unsupported server request x/[REDACTED]"));
+        Assert.DoesNotContain(ev, e => e.ToString()!.Contains(Key));
+    }
+
+    [Theory]
+    [InlineData("write", """{"title":""}""", "write")]
+    [InlineData("shell", """{"title":" ","rawInput":{},"kind":"execute"}""", "shell")]
+    [InlineData("", """{"title":""}""", "unrecognised tool ")]
+    [InlineData("", """{"title":"\ud800"}""", "unreadable request")]
+    [InlineData("write", """{"title":"\ud800"}""", "write")]
+    public async Task Approval_always_has_a_summary(string tool, string call, string summary)
+    {
+        var server = new FakeOpenCode { OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}""") };
+        // Written as text: a JSON node cannot hold the unpaired surrogate.
+        server.OnPrompt = (_, o) => o.Transport.Out("""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_test","toolCall":{"toolCallId":"c","name":"TOOL","kind":"edit",MORE}}""".Replace("TOOL", tool).Replace("MORE", call[1..]));
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny); });
+        Assert.Equal(summary, ev.OfType<ApprovalRequested>().Select(a => a.Summary).Concat(ev.OfType<ApprovalAutoResolved>().Select(a => a.Summary)).Single());
     }
 
     [Fact]

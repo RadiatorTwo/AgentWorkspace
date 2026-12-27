@@ -15,7 +15,7 @@ internal sealed class UnusableEndpointProvider(OpenCodeProvider provider, OpenCo
 
     /// <summary>The executable counts as found even if it is not: the status views would otherwise report that instead of the key.</summary>
     public Task<ProviderStatus> GetStatusAsync(CancellationToken ct)
-        => Task.FromResult(new ProviderStatus(true, ExecutableResolver.Resolve(options.ExecutablePath)?.DisplayPath, null, false, null, problem));
+        => Task.FromResult(new ProviderStatus(true, ExecutableResolver.Resolve(options.ExecutablePath)?.DisplayPath ?? $"Executable not found: {options.ExecutablePath}", null, false, null, problem));
 
     public Task<IReadOnlyList<ModelInfo>> ListModelsAsync(CancellationToken ct) => Task.FromException<IReadOnlyList<ModelInfo>>(Unusable());
     public Task<IAgentSession> StartSessionAsync(SessionOptions options, CancellationToken ct) => Task.FromException<IAgentSession>(Unusable());

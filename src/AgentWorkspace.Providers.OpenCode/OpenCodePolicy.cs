@@ -1,5 +1,6 @@
 using AgentWorkspace.Core.Permissions;
 using AgentWorkspace.Infrastructure;
+using AgentWorkspace.Mcp;
 
 namespace AgentWorkspace.Providers.OpenCode;
 
@@ -25,13 +26,14 @@ public static class OpenCodePolicy
     {
         const string denied = "OpenCode policy entry denies the tool; the host also rejects the request.";
         const string hostOnly = "The host rejects the request; OpenCode itself has no rule for this category.";
+        const string shellPaths = " This covers file tools only: a shell command is classified as Commands, whatever paths it touches.";
         const string gated = "OpenCode asks the host before every action; the host answers from this policy.";
         EffectivePermission Item(PermissionCategory c) => p.Get(c) == PermissionLevel.Deny
             ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.Enforced, denied)
             : new(c, p.Get(c), p.Get(c), EnforcementKind.ApprovalGated, gated);
         // DeniedResources has no entry for these categories.
         EffectivePermission HostItem(PermissionCategory c) => p.Get(c) == PermissionLevel.Deny
-            ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.ApprovalGated, hostOnly)
+            ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.ApprovalGated, c == PermissionCategory.ExternalDirectories ? hostOnly + shellPaths : hostOnly)
             : Item(c);
         EffectivePermission Git(PermissionCategory c) => p.Commands == PermissionLevel.Deny
             ? new(c, p.Get(c), PermissionLevel.Deny, EnforcementKind.Enforced, denied)
@@ -59,7 +61,8 @@ public static class OpenCodePolicy
     /// <param name="orchestratorMcpName">Name of the attached orchestrator MCP server; null when the session has none.</param>
     public static Decision Classify(PermissionPolicy p, string kind, string toolName, string command, IReadOnlyList<string> paths, IReadOnlyList<string> sessionDirectories, string? orchestratorMcpName)
     {
-        if (orchestratorMcpName != null && toolName.StartsWith(orchestratorMcpName + "_", StringComparison.Ordinal))
+        // Exact names: a server the user calls "orchestrator_extra" shares the prefix.
+        if (orchestratorMcpName != null && OrchestratorTools.All.Any(t => toolName == $"{orchestratorMcpName}_{t.Name}"))
             return new(PermissionCategory.Delegation, p.Delegation, "orchestrator tool");
         if (toolName == "external_directory")
             return new(PermissionCategory.ExternalDirectories, p.ExternalDirectories, "access outside the session directories");
@@ -67,8 +70,11 @@ public static class OpenCodePolicy
             return new(PermissionCategory.Commands, PermissionLevel.Deny, $"unrecognised tool {toolName}");
         if (kind == "execute")
         {
-            if (GitCommandPatterns.Push().IsMatch(command)) return new(PermissionCategory.GitPush, PermissionPolicy.Min(p.Commands, p.GitPush), "git push");
-            if (GitCommandPatterns.Commit().IsMatch(command)) return new(PermissionCategory.GitCommit, PermissionPolicy.Min(p.Commands, p.GitCommit), "git commit");
+            bool push = GitCommandPatterns.Push().IsMatch(command), commit = GitCommandPatterns.Commit().IsMatch(command);
+            // Its own reason, so that an "always allow" for one of the two does not cover both.
+            if (push && commit) return new(p.GitCommit < p.GitPush ? PermissionCategory.GitCommit : PermissionCategory.GitPush, PermissionPolicy.Min(p.Commands, PermissionPolicy.Min(p.GitPush, p.GitCommit)), "git commit and push");
+            if (push) return new(PermissionCategory.GitPush, PermissionPolicy.Min(p.Commands, p.GitPush), "git push");
+            if (commit) return new(PermissionCategory.GitCommit, PermissionPolicy.Min(p.Commands, p.GitCommit), "git commit");
             return new(PermissionCategory.Commands, p.Commands, "shell command");
         }
         var decision = kind switch
@@ -79,10 +85,11 @@ public static class OpenCodePolicy
             _ => new Decision(PermissionCategory.Read, p.Read, "session-internal tool"),
         };
         // read, edit, write and patch always target a file: no path means it is unknown, not that it is inside. glob and grep default to the session directory.
-        var pathMissing = paths.Count == 0 && kind is ("read" or "edit");
-        return !pathMissing && paths.All(path => IsInside(sessionDirectories, path))
+        // Its own reason, so that an "always allow" for known outside paths does not cover an unknown one, nor the other way round.
+        var pathUnknown = paths.Count == 0 && kind is ("read" or "edit") || paths.Any(string.IsNullOrWhiteSpace);
+        return !pathUnknown && paths.All(path => IsInside(sessionDirectories, path))
             ? decision
-            : new(PermissionCategory.ExternalDirectories, PermissionPolicy.Min(decision.Level, p.ExternalDirectories), $"{decision.Reason} outside the session directories");
+            : new(PermissionCategory.ExternalDirectories, PermissionPolicy.Min(decision.Level, p.ExternalDirectories), decision.Reason + (pathUnknown ? " without a known path" : " outside the session directories"));
     }
 
     /// <summary>Resources of the "tool.use" policy entries that hard-deny what the policy denies, plus what no managed session may use.</summary>

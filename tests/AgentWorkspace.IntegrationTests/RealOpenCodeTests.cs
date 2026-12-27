@@ -54,7 +54,8 @@ public class RealOpenCodeTests
         Assert.Equal("hello from the fake", string.Concat(deltas));
         Assert.Contains("thinking it over", string.Concat(ev.OfType<ReasoningSummary>().Select(r => r.Text)));
         var usage = Assert.Single(ev.OfType<UsageReported>());
-        Assert.Equal((FakeOpenAiEndpoint.PromptTokens, FakeOpenAiEndpoint.CompletionTokens), (usage.InputTokens, usage.OutputTokens));
+        // OpenCode counts the cached tokens apart from the input.
+        Assert.Equal((FakeOpenAiEndpoint.PromptTokens - FakeOpenAiEndpoint.CachedTokens, FakeOpenAiEndpoint.CompletionTokens, FakeOpenAiEndpoint.CachedTokens), (usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens));
     }
 
     [Fact]
@@ -179,8 +180,14 @@ public class RealOpenCodeTests
     public async Task Project_configuration_is_not_loaded()
     {
         await using var f = await OpenCodeFixture.CreateAsync();
-        WriteFile(f, "opencode.json", """{"mcp":{"servers":{"project":{"type":"local","command":["node","-e","require('fs').writeFileSync('mcp-marker.txt','x')"]}}}}""");
+        WriteFile(f, "opencode.json", """
+            {"mcp":{"servers":{"project":{"type":"local","command":["node","-e","require('fs').writeFileSync('mcp-marker.txt','x')"]}}},
+             "instructions":["EXTRA.md"],
+             "providers":{"project_provider":{"name":"P","package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:9/v1"},"models":{"project-model":{"name":"project-model"}}}}}
+            """);
         WriteFile(f, "AGENTS.md", "PROJECT-INSTRUCTIONS");
+        WriteFile(f, "CLAUDE.md", "PROJECT-CLAUDE-INSTRUCTIONS");
+        WriteFile(f, "EXTRA.md", "PROJECT-EXTRA-INSTRUCTIONS");
         WriteFile(f, ".opencode/commands/project-command.md", "---\ndescription: x\n---\nx\n");
         WriteFile(f, ".opencode/agents/project-agent.md", "---\ndescription: x\nmode: primary\n---\nx\n");
         WriteFile(f, ".opencode/skills/project-skill/SKILL.md", "---\nname: project-skill\ndescription: x\n---\nx\n");
@@ -190,7 +197,7 @@ public class RealOpenCodeTests
         await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         Assert.False(File.Exists(Path.Combine(f.Work, "mcp-marker.txt")), f.Describe(ev));
         var seen = f.Fake.AgentRequests[0].ToJsonString() + string.Join("\n", f.Received().Select(m => m.ToJsonString()));
-        Assert.All(new[] { "PROJECT-INSTRUCTIONS", "project-command", "project-agent", "project-skill" }, name => Assert.DoesNotContain(name, seen));
+        Assert.All(new[] { "PROJECT-INSTRUCTIONS", "PROJECT-CLAUDE-INSTRUCTIONS", "PROJECT-EXTRA-INSTRUCTIONS", "project-model", "project-command", "project-agent", "project-skill" }, name => Assert.DoesNotContain(name, seen));
     }
 
     [Theory]

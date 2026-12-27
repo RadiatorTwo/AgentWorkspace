@@ -44,7 +44,8 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         ReasoningSummaries = Support.Supported, OsSandbox = Support.Unsupported,
         Notes = "Verified with OpenCode 2.6.7 (opencode acp) and a fake model on localhost, not with a real model or login. " +
             "The project's own OpenCode configuration is not loaded, because it could override the permissions set here: " +
-            "no AGENTS.md, opencode.json or .opencode directory, and so no commands, agents, skills or MCP servers of the project.",
+            "no AGENTS.md or CLAUDE.md, no opencode.json (with its instructions, providers and models) and no .opencode directory, " +
+            "and so no commands, agents, skills or MCP servers of the project.",
     };
 
     public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);

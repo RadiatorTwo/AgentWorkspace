@@ -31,9 +31,9 @@ For Claude Code and Codex no API key is read, stored or passed by the applicatio
 | Multi-turn on one process | Supported | Supported | Supported |
 | Session resume by provider ID | Supported (`--resume <id>`) | Supported (`thread/resume`; only after at least one turn ran) | Supported (`session/resume`) |
 | Tool call events | Supported (`assistant.tool_use`, `user.tool_result`) | Supported (`item/started`/`item/completed`: commandExecution, fileChange, mcpToolCall) | Supported (`tool_call`, `tool_call_update`) |
-| Host approvals | Supported (`--permission-prompt-tool stdio` → `can_use_tool`) | Supported (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`) | Supported (`session/request_permission`); see the residual gap below |
+| Host approvals | Supported (`--permission-prompt-tool stdio` → `can_use_tool`) | Supported (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval`) | Supported (`session/request_permission`); see "Permission enforcement (OpenCode)" |
 | Interrupt a running turn | Supported (`interrupt` control request; session stays usable) | Supported (`turn/interrupt`) | Supported (`session/cancel`; session stays usable) |
-| Usage reporting | Supported (`result.usage`, `total_cost_usd` as reported) | Supported (`thread/tokenUsage/updated`; no cost reported) | Supported (`usage` in the answer to `session/prompt`). The cost comes from `usage_update`; only a cost of 0 was seen, so a priced model is **NOT VERIFIED** |
+| Usage reporting | Supported (`result.usage`, `total_cost_usd` as reported) | Supported (`thread/tokenUsage/updated`; no cost reported) | Supported (`usage` in the answer to `session/prompt`; tokens read from the cache are reported apart from the input tokens). The cost comes from `usage_update`; only a cost of 0 was seen, so a priced model is **NOT VERIFIED** |
 | Reasoning summaries | Provider sends empty `thinking` blocks in this mode → nothing is shown (never inferred) | Supported when the provider emits `reasoning` items | Supported (`agent_thought_chunk`) |
 | OS-level sandbox | Unsupported (no OS sandbox; enforcement is tool removal + approval gating) | Supported (`sandbox`: `read-only` / `workspace-write`, verified from the `thread/start` response) | Unsupported (OpenCode has none) |
 | Orchestrator MCP attachment (coordinator role) | Supported (`--mcp-config` + `--strict-mcp-config`, HTTP, bearer token from env) | **NOT VERIFIED** → the adapter refuses coordinator sessions for Codex with `Unsupported` | Supported (`mcpServers` in `session/new`, HTTP, bearer token in a header) |
@@ -185,14 +185,20 @@ with `stopReason` and `usage`.
 ### Generated config
 
 Each process gets its own config file, named in `OPENCODE_CONFIG`, which OpenCode merges with the user's configuration. The user's files are never
-written. The file is deleted with the session; files left by a crash are removed at the next start. It holds the permission rules of the session and,
-for a custom endpoint, its provider entry. It holds no secret.
+written. The user's own `OPENCODE_CONFIG`, if set, is replaced for managed sessions of the built-in provider, so the file it names is not loaded. The generated file is
+deleted with the session; files left by a crash are removed at the next start. It holds the permission rules of the session and, for a custom endpoint, its provider entry.
+It holds no secret.
+
+OpenCode goes on without the file when it is missing, and watches it while it runs: with the file gone, before the start or later, it ran a shell command without a
+request. A session therefore does not start without the file, and before each turn the adapter checks again and ends the session with `PolicyUnenforceable` if it is
+gone. **Not covered:** a file that is deleted during a turn or changed at any time.
 
 **The project's own OpenCode configuration is not loaded.** OpenCode applies it after the generated file, so a project could replace the session's rules. The
 adapter therefore sets `OPENCODE_CONFIG_PROJECT_DISABLE=1` and `OPENCODE_DISABLE_PROJECT_CONFIG=1`, which OpenCode reads if the first is not set. Managed sessions lose:
 
-* the project's `AGENTS.md`: the model does not get these instructions; put what it must know in the role prompt or the task,
-* `opencode.json` and the `.opencode` directory: commands, agents, skills and MCP servers of the project.
+* the project's `AGENTS.md` and `CLAUDE.md`: the model does not get these instructions; put what it must know in the role prompt or the task,
+* the project's `opencode.json`: its MCP servers, its provider and model entries, and the files it names under `instructions`,
+* the project's `.opencode` directory: commands, agents and skills.
 
 Project plugins and skills in a project's `.claude` or `.agents` directory should be gone too, according to the binary; this was not tested. The user's own
 configuration is still loaded.
@@ -235,6 +241,7 @@ What this means in use:
 * `opencode_worktree_remove` is still offered to the model, because OpenCode checks it as `edit`. The host rejects the call, which ends the turn.
 * Any other tool, among them those of the user's own MCP servers and plugins, is not on the allowlist, and the host rejects unknown names.
 * `External directories` does not cover shell commands: a command that touches an outside path arrives as an ordinary shell request.
+* A command that both commits and pushes gets the stricter of the two levels.
 * Git commit/push checks are pattern based and not a security boundary. OpenCode's own entry misses `git -c … commit`; the host's pattern catches that form.
 
 **A project cannot override the allowlist** in 2.6.7, because its configuration is not loaded. Tested with an allow-all rule for the `build` agent in `opencode.json`,
@@ -253,8 +260,9 @@ API keys:
 * The key goes to OpenCode only in the environment of the `opencode acp` process (`AGENTWORKSPACE_KEY_…`), not in arguments and not in the config file.
 * The application itself sends the key only to the endpoint, in the `Authorization` header of the one request that finds out why a session got no models.
 * **The agent can read it.** Every shell command the agent runs inherits that environment. An agent with Commands and Network allowed can therefore leak the key.
-* The key is replaced by `[REDACTED]` in messages, tool input and output, approval requests, errors and diagnostics, not in file paths, tool names and the raw
-  usage JSON.
+* The key is replaced by `[REDACTED]` in what the adapter reports from a session: messages, tool names, input and output, file paths, approval requests and the reasons
+  for automatic answers, usage data, errors and diagnostics. Not replaced: IDs that OpenCode assigns to messages, tool calls and requests; names of changed files that
+  the application finds through git; texts a coordinator passes to the orchestrator's tools, such as task instructions.
   This catches only the literal text: a command that encodes the key gets past it.
 * A key split across two streamed text chunks is **not** redacted in those chunks. The completed message is.
 * Redaction ignores secrets under 8 characters, so shorter keys are refused.

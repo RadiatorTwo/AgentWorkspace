@@ -3,7 +3,8 @@ namespace AgentWorkspace.Desktop.Services;
 /// <summary>
 /// The directory for the OpenCode configs of this app instance: <c>run-&lt;guid&gt;</c> with a <c>lock</c> file that stays open while the instance runs.
 /// Creating it also removes the directories of instances that ended without cleaning up. Nothing else in the parent is touched:
-/// the data directory is configurable, so the parent may be OpenCode's own directory.
+/// the data directory is configurable, so the parent may be OpenCode's own directory. A <c>run-*</c> directory without a lock file
+/// is left alone too: it may be foreign, or belong to an instance that is just creating its lock.
 /// </summary>
 public sealed class OpenCodeRunDirectory : IDisposable
 {
@@ -34,8 +35,11 @@ public sealed class OpenCodeRunDirectory : IDisposable
     private static void DeleteUnused(string directory)
     {
         var file = System.IO.Path.Combine(directory, LockName);
-        // Opened first: outside Windows a file can be deleted although another process holds it.
-        if (File.Exists(file)) new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose).Dispose();
+        // A link leads to a directory this app did not create.
+        if (!File.Exists(file) || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return;
+        // Opened first: outside Windows a file can be deleted although another process holds it. The lock goes last, so that a failed cleanup is tried again at the next start.
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            foreach (var config in Directory.GetFiles(directory, "*.json")) File.Delete(config);
         Directory.Delete(directory, recursive: true);
     }
 

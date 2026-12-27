@@ -101,11 +101,22 @@ public sealed class AcpRpc : IAsyncDisposable
         }
     }
 
-    /// <summary>Never throws: the request is already taken off the pending list, so a throw here would leave its caller waiting.</summary>
+    /// <summary>
+    /// Never throws: the request is already taken off the pending list, so a throw here would leave its caller waiting.
+    /// A name or string that is not valid Unicode (an unpaired surrogate) counts as missing.
+    /// </summary>
     private static AcpError ParseError(JsonElement err)
     {
-        static JsonElement? Get(JsonElement? e, string name) => e is { ValueKind: JsonValueKind.Object } o && o.TryGetProperty(name, out var v) ? v : null;
-        static string? Str(JsonElement? e) => e is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+        static JsonElement? Get(JsonElement? e, string name)
+        {
+            try { return e is { ValueKind: JsonValueKind.Object } o && o.TryGetProperty(name, out var v) ? v : null; }
+            catch (InvalidOperationException) { return null; }
+        }
+        static string? Str(JsonElement? e)
+        {
+            try { return e is { ValueKind: JsonValueKind.String } s ? s.GetString() : null; }
+            catch (InvalidOperationException) { return null; }
+        }
         static int? Int(JsonElement? e) => e is { ValueKind: JsonValueKind.Number } n && n.TryGetInt32(out var i) ? i : null;
         var data = Get(err, "data");
         return new AcpError(Int(Get(err, "code")) ?? 0, Str(Get(err, "message")) ?? err.GetRawText(), Str(Get(data, "errorName")) ?? "", Int(Get(data, "status")),

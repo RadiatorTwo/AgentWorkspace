@@ -19,6 +19,7 @@ public sealed class OpenCodeSession : IAgentSession
     private const string Agent = "build";
     /// <summary>The version the adapter's protections were checked with. An older one may not know them, above all the switch for project configuration.</summary>
     private static readonly Version MinimumVersion = new(2, 6, 7);
+    private const string ConfigMissing = "The generated OpenCode configuration file is missing. Without it OpenCode runs tools without asking the host, so ";
     private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(60);
 
     private readonly AcpRpc _rpc;
@@ -129,6 +130,8 @@ public sealed class OpenCodeSession : IAgentSession
         }
         if (o.Effort.Length > 0 && ConfigOption(options, "effort").ValueKind == JsonValueKind.Object) await SetAsync("effort", o.Effort).ConfigureAwait(false);
         RequireAgent(AgentOf(options));
+        // OpenCode has read the file by now, so it was there if it still is.
+        if (!File.Exists(configPath)) throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, ConfigMissing + "the session was not started.");
         session._updates.Close("The session has started.");
         lock (session._gate)
         {
@@ -186,15 +189,21 @@ public sealed class OpenCodeSession : IAgentSession
     internal static IEnumerable<(string Value, string Name)> OptionValues(JsonElement option) => OpenCodeEventMapper.Items(option, "options").SelectMany(o =>
         OpenCodeEventMapper.Prop(o, "options").ValueKind == JsonValueKind.Array ? OptionValues(o) : [(OpenCodeEventMapper.Str(o, "value"), OpenCodeEventMapper.Str(o, "name"))]);
 
-    // Emit, CancelPending, FailTurn, SeeAgent and LeaveAgent are called with _gate held.
+    // Emit, CancelPending, FailTurn, SeeAgent and EndSession are called with _gate held.
     private void Emit(AgentEvent e) => _turn?.Writer.TryWrite(e switch
     {
         // The agent can read the endpoint's key from its environment, so it can turn up in anything it writes.
         TextDelta x => x with { Text = _redactor.Redact(x.Text) },
         MessageCompleted x => x with { Text = _redactor.Redact(x.Text) },
         ReasoningSummary x => x with { Text = _redactor.Redact(x.Text) },
-        ToolCallStarted x => x with { InputJson = _redactor.Redact(x.InputJson) },
-        ToolCallCompleted x => x with { Output = _redactor.Redact(x.Output) },
+        ToolCallStarted x => x with { ToolName = _redactor.Redact(x.ToolName), InputJson = _redactor.Redact(x.InputJson) },
+        ToolCallCompleted x => x with { ToolName = _redactor.Redact(x.ToolName), Output = _redactor.Redact(x.Output) },
+        FileOperationObserved x => x with { Path = _redactor.Redact(x.Path) },
+        // Their summary and details were redacted before they were cut.
+        ApprovalRequested x => x with { ToolName = _redactor.Redact(x.ToolName) },
+        ApprovalAutoResolved x => x with { ToolName = _redactor.Redact(x.ToolName), Reason = _redactor.Redact(x.Reason) },
+        UsageReported x => x with { RawJson = _redactor.Redact(x.RawJson) },
+        UsageLimitStatus x => x with { RawJson = _redactor.Redact(x.RawJson) },
         ProviderError x => x with { Message = _redactor.Redact(x.Message) },
         TurnCompleted x => x with { FinalText = _redactor.Redact(x.FinalText), Error = x.Error == null ? null : _redactor.Redact(x.Error) },
         _ => e,
@@ -220,14 +229,15 @@ public sealed class OpenCodeSession : IAgentSession
     {
         if (configOptions.ValueKind == JsonValueKind.Undefined) return;
         _mode = AgentOf(configOptions);
-        if (_started && _mode != Agent) LeaveAgent(_mode);
+        if (_started && _mode != Agent)
+            EndSession((_mode.Length > 0 ? $"OpenCode switched the session to its '{_mode}' agent." : "OpenCode reported no readable agent for the session.") + $" Only '{Agent}' asks the host before a tool runs, so the session was ended.");
     }
 
-    /// <summary>Ends the session: under another agent OpenCode runs tools without asking.</summary>
-    private void LeaveAgent(string mode)
+    /// <summary>Ends the session because OpenCode would run tools without asking.</summary>
+    private void EndSession(string reason)
     {
         if (_ended != null) return;
-        _ended = (mode.Length > 0 ? $"OpenCode switched the session to its '{mode}' agent." : "OpenCode reported no readable agent for the session.") + $" Only '{Agent}' asks the host before a tool runs, so the session was ended.";
+        _ended = reason;
         var open = new List<string>();
         foreach (var id in _pending.Keys)
             if (_pending.TryRemove(id, out var p))
@@ -272,22 +282,24 @@ public sealed class OpenCodeSession : IAgentSession
         if (method != "session/request_permission")
         {
             _ = SendAsync(() => _rpc.RespondErrorAsync(idRaw, -32601, $"Unsupported server request: {method}"));
-            lock (_gate) Emit(new RawDiagnostic("stdout", $"declined unsupported server request {method}"));
+            lock (_gate) Emit(new RawDiagnostic("stdout", Clip($"declined unsupported server request {method}", 4000)));
             return;
         }
         OpenCodePolicy.Decision d; string tool = "", summary = "";
         try
         {
             var call = OpenCodeEventMapper.Prop(p, "toolCall");
+            tool = OpenCodeEventMapper.Str(call, "name");
             var kind = OpenCodeEventMapper.Str(call, "kind");
             var title = OpenCodeEventMapper.Str(call, "title");
             var command = OpenCodeEventMapper.Str(OpenCodeEventMapper.Prop(call, "rawInput"), "command") is { Length: > 0 } c ? c : title;
-            tool = OpenCodeEventMapper.Str(call, "name");
             summary = Clip(kind == "execute" ? command : title, 400);
             d = OpenCodePolicy.Classify(_options.Permissions, kind, tool, command, Paths(call), _directories, Orchestrator(_options)?.Name);
         }
         // A string that is not valid Unicode cannot be read, so it cannot be judged.
         catch (InvalidOperationException) { d = new(PermissionCategory.Commands, PermissionLevel.Deny, "unreadable request"); }
+
+        if (string.IsNullOrWhiteSpace(summary)) summary = string.IsNullOrWhiteSpace(tool) ? d.Reason : Clip(tool, 400);
 
         string? answer;
         lock (_gate)
@@ -303,12 +315,13 @@ public sealed class OpenCodeSession : IAgentSession
                 _state.RejectedSummary = summary;
                 Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Deny, $"policy denies {d.Reason}"));
             }
+            // The turn is over or being cancelled: nothing may run any more, and nobody is left to ask.
+            else if (_turn == null || _state.InterruptRequested || _state.UsageLimit != null) answer = null;
             else if (d.Level == PermissionLevel.Allow || _sessionGrants.ContainsKey(d.GrantKey))
             {
                 answer = "once";
                 Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Allow, d.Level == PermissionLevel.Allow ? $"policy allows {d.Reason}" : $"user always allows {d.Reason} in this session"));
             }
-            else if (_turn == null || _state.InterruptRequested || _state.UsageLimit != null) answer = null; // Nobody is left to answer it.
             else
             {
                 _pending[idRaw] = new Pending(d, tool, summary);
@@ -426,6 +439,8 @@ public sealed class OpenCodeSession : IAgentSession
                 // Clears what a turn without an answer, or a late update, left behind.
                 _state.EndTurn();
                 _turn = channel;
+                // OpenCode watches the file and drops the rules when it disappears.
+                if (!File.Exists(_configPath)) EndSession(ConfigMissing + "the session was ended.");
                 if (_ended != null) FailTurn(ProviderErrorKind.PolicyUnenforceable, _ended, "session ended");
                 else
                 {
@@ -459,7 +474,8 @@ public sealed class OpenCodeSession : IAgentSession
         }
         catch (AcpRpcException ex)
         {
-            map = () => _state.UsageLimit is { } limit ? MapError(limit, _limitedAt) : MapError(ex.Error, DateTimeOffset.UtcNow);
+            map = () => _state.InterruptRequested ? OpenCodeEventMapper.MapInterrupted(_state)
+                : _state.UsageLimit is { } limit ? MapError(limit, _limitedAt) : MapError(ex.Error, DateTimeOffset.UtcNow);
         }
         catch (ProviderException ex)
         {

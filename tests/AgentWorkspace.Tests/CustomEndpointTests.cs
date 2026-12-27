@@ -200,6 +200,11 @@ public class CustomEndpointTests
         var status = await provider.GetStatusAsync(TestContext.Current.CancellationToken);
         Assert.Equal("Stored key unreadable. Enter it again in Settings.", status.Error);
         Assert.False(status.Authenticated);
+
+        // The card starts with the path. Without an executable it says so instead of showing an empty line.
+        await NewSettings(h, new DpapiSecretProtector()).SaveAsync(new AppSettings { OpenCodePath = "no-such-opencode", CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = "not base64!" }] });
+        status = await h.Services.GetRequiredService<ProviderRegistry>().Find("custom_box")!.GetStatusAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(("Executable not found: no-such-opencode", "Stored key unreadable. Enter it again in Settings."), (status.ExecutablePath, status.Error));
     }
 
     [Theory]
@@ -262,6 +267,11 @@ public class CustomEndpointTests
         var stale = Write("run-old", "s-1.json"); Write("run-old", "lock");
         var unlocked = Write("run-no-lock", "s-1.json");
         var live = Write("run-live", "s-1.json");
+        // A link to a directory elsewhere, which has a lock file as well.
+        var target = TestHost.NewDir("link-target");
+        foreach (var name in new[] { "lock", "s-1.json" }) File.WriteAllText(Path.Combine(target, name), "{}");
+        var link = Path.Combine(data, "opencode", "run-link");
+        if (OperatingSystem.IsWindows()) Junction(link, target); else Directory.CreateSymbolicLink(link, target);
         using var held = new FileStream(Write("run-live", "lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
         await using var sp = AppHost.Build(data, new ManualUiPump());
@@ -270,9 +280,20 @@ public class CustomEndpointTests
         Assert.All(foreign, f => Assert.True(File.Exists(f), f));
         Assert.True(File.Exists(live));
         Assert.False(Directory.Exists(Path.GetDirectoryName(stale)));
-        Assert.False(Directory.Exists(Path.GetDirectoryName(unlocked)));
+        // It may be foreign, or belong to an instance that is just creating its lock.
+        Assert.True(File.Exists(unlocked));
+        Assert.True(Directory.Exists(link));
+        Assert.Equal(2, Directory.GetFiles(target).Length);
         Assert.True(Directory.Exists(own));
         Assert.Equal(Path.Combine(data, "opencode"), Path.GetDirectoryName(own));
+    }
+
+    /// <summary>Unlike a symbolic link, a junction needs no special right on Windows.</summary>
+    private static void Junction(string link, string target)
+    {
+        using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target]) { RedirectStandardOutput = true, UseShellExecute = false })!;
+        p.WaitForExit();
+        Assert.Equal(0, p.ExitCode);
     }
 
     [Fact]
