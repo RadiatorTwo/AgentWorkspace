@@ -41,7 +41,8 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         ModelDiscovery = Support.Supported, Effort = Support.NotVerified, McpClient = Support.Supported, UsageReporting = Support.Supported,
         ReasoningSummaries = Support.Supported, OsSandbox = Support.Unsupported,
         Notes = "Verified with OpenCode 2.6.7 (opencode acp) and a fake model on localhost, not with a real model or login. " +
-            "A project opencode.json that redefines the build agent's permissions can silence \"Ask\"; \"Deny\" for read, write, commands and network holds.",
+            "A project opencode.json that redefines the build agent's permissions can silence \"Ask\" and bring back Code Mode, which runs scripts without asking, also under \"Deny\". " +
+            "\"Deny\" then still blocks OpenCode's own file, shell and web tools, but not Code Mode. Do not run agents in a repository you do not trust.",
     };
 
     public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);

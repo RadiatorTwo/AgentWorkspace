@@ -107,6 +107,7 @@ public static class OpenCodeEventMapper
     }
 
     /// <summary>Maps an error answer to <c>session/prompt</c>, which ends the turn.</summary>
+    /// <param name="now">When the error was reported; a retry time counts from then.</param>
     public static IEnumerable<AgentEvent> MapPromptError(AcpError e, OpenCodeMapperState s, DateTimeOffset now)
     {
         var kind = Classify(e);

@@ -210,23 +210,26 @@ What this means in use:
 * **OpenCode slash commands are not available.** A project command file can run shell commands and switch the agent without asking, so a prompt that starts
   with `/` is sent with `Message:` in front of it and reaches the model as text.
 * **Subagents are not available**, whatever the policy: a child session uses its own agent's rules. Code Mode (`execute`) and OpenCode's tools for managing
-  sessions are denied for the same reason.
+  sessions are denied for the same reason, but only by the allowlist, which a project can override (see below).
 * `opencode_worktree_remove` is still offered to the model, because OpenCode checks it as `edit`. The host rejects the call, which ends the turn.
 * Any other tool, among them those of the user's own MCP servers and plugins, is not on the allowlist, and the host rejects unknown names.
 * `External directories` does not cover shell commands: a command that touches an outside path arrives as an ordinary shell request.
 * Git commit/push checks are pattern based and not a security boundary. OpenCode's own entry misses `git -c … commit`; the host's pattern catches that form.
 
-**Residual gap: a project can switch "Ask" off.** Agent rules of the project's `opencode.json` are applied after the generated ones. With a file that sets
+**Residual gap: a project can override the allowlist.** Do not run agents in a repository you do not trust, whatever their permissions. Agent rules of the project's `opencode.json` are applied after the generated ones. With a file that sets
 `agents.build.permissions` to allow everything:
 
 * Under `Ask`, a shell command **ran without a request**. The same rule brings Code Mode (`execute`) back. Checks that only the host makes (external
   directories, git commands with options, unknown tools) need such a request, so they no longer apply either. This last point is a conclusion; only the
   shell command was run.
-* Under `Deny`, `read`, `glob`, `grep`, `edit`, `shell`, `webfetch` and `websearch` stayed blocked, also when the file adds an allow-all entry to `policies`.
+* Under `Deny`, OpenCode's own tools stay blocked by the policy entries. `shell` was run with this rule alone and together with an allow-all entry in the
+  project's `policies`; `read`, `glob`, `grep`, `edit`, `webfetch`, `websearch` and `subagent` only with both together.
+* Under `Deny`, **Code Mode still runs without a request**: a read-only session ran a script and started another session with it. A shell command in that session
+  stayed blocked. No policy entry can prevent Code Mode itself: OpenCode checks `tool.use` entries only when a tool asks for permission, and `execute`
+  does not (read in the 2.6.7 binary; an entry `execute:*` was tried and had no effect).
+* Code Mode reaches the tools of MCP servers. That the user's MCP tools are blocked under `Deny` with such a project file is therefore not proven, neither
+  through Code Mode nor when they are offered directly. MCP servers and plugins defined by a project were not tested.
 * An allow-all rule at the top level (`permissions`) or in `policies` alone changes nothing: the host is still asked.
-
-Do not run agents with `Ask` or `Allow` on Write, Commands or Network in a repository whose `opencode.json` you do not trust; use `Deny`. Plugins in a project
-were not tested.
 
 ### Custom endpoints
 
@@ -238,7 +241,8 @@ API keys:
 * A key is stored encrypted with Windows DPAPI for the current user. On other systems saving a key is refused.
 * The key goes to OpenCode only in the environment of the `opencode acp` process (`AGENTWORKSPACE_KEY_…`), not in arguments and not in the config file.
 * **The agent can read it.** Every shell command the agent runs inherits that environment. An agent with Commands and Network allowed can therefore leak the key.
-* The key is replaced by `[REDACTED]` in messages, tool input and output, approval requests, errors and diagnostics, not in file paths and tool names.
+* The key is replaced by `[REDACTED]` in messages, tool input and output, approval requests, errors and diagnostics, not in file paths, tool names and the raw
+  usage JSON.
   This catches only the literal text: a command that encodes the key gets past it.
 * A key split across two streamed text chunks is **not** redacted in those chunks. The completed message is.
 * Redaction ignores secrets under 8 characters, so shorter keys are refused.
@@ -262,6 +266,8 @@ every time). Every 429 counts as a usage limit, also a short rate limit.
 * How the user's own OpenCode configuration (MCP servers, plugins, agents, rules) interacts with the generated one. The tests use empty OpenCode directories.
 * Rejecting a permission request that is open at the moment OpenCode switches the agent (unit test only).
 * A real OpenAI-compatible server. All runs used the fake endpoint of the test project, with a key and without typed model IDs.
+* Which servers OpenCode itself contacts. It may contact its own at start: it lists its own online models even with empty directories. The tests only show that
+  the selected model and the request for the session title stay on the endpoint.
 * The status check, the `effort` option, and the cost of a priced model (see the capability matrix).
 
 ## Known limitations (all providers)
@@ -287,7 +293,7 @@ the test process, and gives OpenCode its own data and configuration directories.
 | `ClaudeRealTests`: status + model discovery; streamed chat + resume; interrupt (session stays usable); Ask policy → approval → denial prevents the write; approved write observed + Deny policy removes the tool | 5 / 5 passed |
 | `CodexRealTests`: status + model discovery; streamed chat + resume; interrupt; read-only policy prevents writes even with user MCP servers configured; writer policy allows a workspace write and the file change is observed | 5 / 5 passed |
 | `RealDelegationTests` (real Claude coordinator → orchestrator MCP → real Codex worker writes a file → result delivered → `complete_workflow`) | 1 / 1 passed |
-| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 29 / 29 passed |
+| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 30 / 30 passed |
 
 What the tests in `RealOpenCodeTests` show:
 
@@ -298,7 +304,7 @@ What the tests in `RealOpenCodeTests` show:
 | Built-in provider (isolated configuration, fake model) | `Built_in_provider_uses_the_models_of_the_users_configuration_and_still_asks` |
 | Host approvals, writes, file operations | `Write_and_shell_ask_the_host_and_a_rejection_holds`, `Allowed_write_is_observed_and_a_read_only_session_writes_nothing` |
 | Policy entries | `Denied_tools_fail_without_a_request_and_the_turn_goes_on`, `Denied_git_commands_fail_without_a_request_although_commands_are_allowed` |
-| Project `opencode.json`: what holds, and the residual gap | `Project_config_does_not_lift_a_denial`, `Project_config_silences_ask_only_by_redefining_the_build_agent` |
+| Project `opencode.json`: what holds, and the residual gap | `Project_config_does_not_lift_a_denial`, `Project_config_silences_ask_only_by_redefining_the_build_agent`, `Code_mode_runs_without_asking_even_in_a_read_only_session_when_a_project_redefines_the_build_agent` |
 | Session directories | `Write_is_judged_by_the_session_directories` |
 | Code Mode, child sessions, worktree removal | `Model_cannot_start_a_session_that_does_not_ask`, `Worktree_removal_which_opencode_treats_as_an_edit_is_rejected_by_the_host` |
 | Slash prompts, role prompt | `Prompt_that_starts_with_a_slash_runs_no_project_command`, `Role_prompt_reaches_the_model_and_a_slash_prompt_after_it_stays_text` |

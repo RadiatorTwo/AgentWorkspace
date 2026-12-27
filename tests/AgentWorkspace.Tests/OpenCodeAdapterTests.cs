@@ -692,6 +692,20 @@ public class OpenCodeAdapterTests
         Assert.True(SpinWait.SpinUntil(() => server.Transport.Killed, TimeSpan.FromSeconds(10)));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reset_time_counts_from_the_notice_and_not_from_the_end_of_the_turn(bool answersTheCancel)
+    {
+        var wait = TimeSpan.FromSeconds(3);
+        DateTimeOffset notice = default;
+        var server = new FakeOpenCode { OnPrompt = (_, o) => { notice = DateTimeOffset.UtcNow; o.Update(Retry(429, ",\"retryAfterMs\":120000")); } };
+        if (answersTheCancel) server.OnCancel = o => _ = Task.Delay(wait).ContinueWith(_ => o.Result(o.PromptId, """{"stopReason":"cancelled"}"""), TaskScheduler.Default);
+        await using var s = await Provider(server, Endpoint, cancelGrace: answersTheCancel ? TimeSpan.FromSeconds(15) : wait).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var limit = Assert.Single((await RunAsync(s)).OfType<UsageLimitStatus>());
+        Assert.InRange((limit.ResetsAt!.Value - notice).TotalSeconds, 120, 122);
+    }
+
     [Fact]
     public async Task Other_retries_are_left_to_opencode_and_an_interrupt_stays_one()
     {

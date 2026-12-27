@@ -37,6 +37,8 @@ public sealed class OpenCodeSession : IAgentSession
     private readonly OpenCodeOptionUpdates _updates = new();
     /// <summary>The agent OpenCode reported last, in an answer or an update; "" when it reported none that can be read.</summary>
     private string _mode = "";
+    /// <summary>When the usage limit of the current turn was reported. Its retry time counts from then, not from the end of the turn.</summary>
+    private DateTimeOffset _limitedAt;
     /// <summary>Set once the session is known to run as <see cref="Agent"/>. From then on leaving it ends the session.</summary>
     private bool _started;
     /// <summary>Why the session was ended; null while it may go on.</summary>
@@ -235,6 +237,7 @@ public sealed class OpenCodeSession : IAgentSession
             // Waiting is left to the host, which can move the work to another provider meanwhile.
             if (!limited && _state.UsageLimit is { } limit && _turn != null)
             {
+                _limitedAt = DateTimeOffset.UtcNow;
                 _ = CancelTurnAsync("usage limit");
                 _ = EndLimitedTurnAsync(_turn, limit);
             }
@@ -378,7 +381,7 @@ public sealed class OpenCodeSession : IAgentSession
         {
             if (_turn != turn) return;
             CancelPending("usage limit");
-            foreach (var e in MapError(limit)) Emit(e);
+            foreach (var e in MapError(limit, _limitedAt)) Emit(e);
             _turn = null;
         }
         _rpc.Transport.Kill();
@@ -430,11 +433,11 @@ public sealed class OpenCodeSession : IAgentSession
         {
             var result = await prompt.ConfigureAwait(false);
             // "cancelled" is then the answer to our own cancel, not to an interrupt.
-            map = () => _state.UsageLimit is { } limit && OpenCodeEventMapper.Str(result, "stopReason") == "cancelled" ? MapError(limit) : OpenCodeEventMapper.MapPromptResult(result, _state);
+            map = () => _state.UsageLimit is { } limit && OpenCodeEventMapper.Str(result, "stopReason") == "cancelled" ? MapError(limit, _limitedAt) : OpenCodeEventMapper.MapPromptResult(result, _state);
         }
         catch (AcpRpcException ex)
         {
-            map = () => MapError(_state.UsageLimit ?? ex.Error);
+            map = () => _state.UsageLimit is { } limit ? MapError(limit, _limitedAt) : MapError(ex.Error, DateTimeOffset.UtcNow);
         }
         catch (ProviderException ex)
         {
@@ -451,7 +454,7 @@ public sealed class OpenCodeSession : IAgentSession
         }
     }
 
-    private IEnumerable<AgentEvent> MapError(AcpError e) => OpenCodeEventMapper.MapPromptError(e with { Message = _redactor.Redact(e.Message) }, _state, DateTimeOffset.UtcNow);
+    private IEnumerable<AgentEvent> MapError(AcpError e, DateTimeOffset at) => OpenCodeEventMapper.MapPromptError(e with { Message = _redactor.Redact(e.Message) }, _state, at);
 
     /// <summary>Redacts before cutting, so that no part of a secret survives at the cut.</summary>
     private string Clip(string s, int length) => _redactor.Redact(s) is var r && r.Length > length ? r[..length] + "…" : r;

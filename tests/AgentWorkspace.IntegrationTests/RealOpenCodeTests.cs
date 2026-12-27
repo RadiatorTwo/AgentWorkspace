@@ -177,6 +177,34 @@ public class RealOpenCodeTests
         Assert.Equal("content", File.ReadAllText(Path.Combine(f.Work, "a.txt")));
     }
 
+    /// <summary>
+    /// A known gap, described in docs/PROVIDERS.md. OpenCode looks at its "tool.use" policies only when a tool asks for permission, and Code Mode never does,
+    /// so no entry in the generated config can deny it. If this fails because Code Mode is blocked, the gap is closed and the document is out of date.
+    /// </summary>
+    [Fact]
+    public async Task Code_mode_runs_without_asking_even_in_a_read_only_session_when_a_project_redefines_the_build_agent()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        File.WriteAllText(Path.Combine(f.Work, "opencode.json"), "{" + BuildAgentRule + "}");
+        const string Child = "CHILD-PROMPT";
+        f.Fake.Script = request => !Messages(request, "user").Contains(Child) ? null
+            : Messages(request, "tool").Length > 0 ? new("child done") : Call("shell", ("command", "echo ran > child-marker.txt"));
+        f.Fake.Enqueue(Call("execute", ("code", "return 'ran-' + (40 + 2)")),
+            Call("execute", ("code", $"return await tools.opencode.session.create({{title:'aw test', model:'custom_fake/fake-small', agent:'plan', prompt:'{Child}'}})")),
+            // Gives the child session the time to run its command.
+            new FakeAnswer("done", Delay: TimeSpan.FromSeconds(5)));
+        var s = await f.StartAsync(f.Options(PermissionPolicy.ReadOnly));
+        var ev = await RunAsync(s, "go");
+        var results = ev.OfType<ToolCallCompleted>().Where(t => t.ToolName == "execute").ToList();
+        Assert.True(results.Count == 2 && results.All(r => !r.IsError), f.Describe(ev));
+        Assert.Contains("ran-42", results[0].Output);
+        Assert.Empty(f.PermissionRequests);
+        // The child session works for the model, but the entries for the denied tools hold there too.
+        var child = f.Fake.Requests.Last(r => Messages(r, "user").Contains(Child) && r["tools"] is JsonArray { Count: > 0 });
+        Assert.Contains(Blocked, Messages(child, "tool"));
+        Assert.False(File.Exists(Path.Combine(f.Work, "child-marker.txt")), f.Describe(ev));
+    }
+
     [Fact]
     public async Task Denied_git_commands_fail_without_a_request_although_commands_are_allowed()
     {
