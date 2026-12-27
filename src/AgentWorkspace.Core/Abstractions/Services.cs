@@ -12,11 +12,29 @@ public interface IProviderRegistry
 {
     IReadOnlyList<IAgentProvider> All { get; }
     IAgentProvider? Find(string id);
+    /// <summary>Raised after <see cref="All"/> changed, on the thread that changed it.</summary>
+    event Action? Changed;
 }
 
-public sealed class ProviderRegistry(IEnumerable<IAgentProvider> providers) : IProviderRegistry
+/// <summary>The providers registered at startup, followed by a set that can be replaced while the app runs.</summary>
+public sealed class ProviderRegistry : IProviderRegistry
 {
-    public IReadOnlyList<IAgentProvider> All { get; } = providers.ToList();
+    private readonly IReadOnlyList<IAgentProvider> _fixed;
+    // Never modified, only replaced as a whole: readers on other threads see either the old or the new list.
+    private volatile IReadOnlyList<IAgentProvider> _all;
+
+    public ProviderRegistry(IEnumerable<IAgentProvider> providers) => _all = _fixed = providers.ToList().AsReadOnly();
+
+    public event Action? Changed;
+    public IReadOnlyList<IAgentProvider> All => _all;
+
+    /// <summary>Replaces the providers added at runtime. One whose ID belongs to a fixed provider is dropped.</summary>
+    public void SetDynamic(IReadOnlyList<IAgentProvider> providers)
+    {
+        _all = _fixed.Concat(providers.Where(d => !_fixed.Any(f => string.Equals(f.Id, d.Id, StringComparison.OrdinalIgnoreCase)))).ToList().AsReadOnly();
+        Changed?.Invoke();
+    }
+
     public IAgentProvider? Find(string id) => All.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
 }
 

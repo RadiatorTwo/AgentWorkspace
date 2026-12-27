@@ -27,7 +27,8 @@ public static class ServiceRegistration
         s.TryAddSingleton<OrchestrationOptions>();
         s.AddSingleton<OrchestrationEvents>();
         s.AddSingleton<GitReader>();
-        s.AddSingleton<IProviderRegistry, ProviderRegistry>();
+        s.AddSingleton<ProviderRegistry>();
+        s.AddSingleton<IProviderRegistry>(sp => sp.GetRequiredService<ProviderRegistry>());
         s.AddSingleton<ProviderLimitTracker>();
         s.AddSingleton<LiveSessionManager>();
         s.AddSingleton<TaskScheduler>();

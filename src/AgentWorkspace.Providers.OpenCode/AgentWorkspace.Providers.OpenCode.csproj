@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\AgentWorkspace.Core\AgentWorkspace.Core.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Infrastructure\AgentWorkspace.Infrastructure.csproj" />
+    <ProjectReference Include="..\AgentWorkspace.Mcp\AgentWorkspace.Mcp.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
+  </ItemGroup>
+</Project>

@@ -192,6 +192,35 @@ public class CoreTests
         var notRepo = await reader.GetStatusAsync(TestHost.NewDir("plain"));
         Assert.False(notRepo.IsRepository);
     }
+
+    [Fact]
+    public void Registry_swaps_dynamic_providers()
+    {
+        var fixedProvider = new MockProvider("a");
+        var registry = new ProviderRegistry([fixedProvider]);
+        var changed = 0;
+        registry.Changed += () => changed++;
+        var before = registry.All;
+
+        registry.SetDynamic([new MockProvider("custom_x"), new MockProvider("A")]);
+        Assert.Equal(["a", "custom_x"], registry.All.Select(p => p.Id));
+        Assert.Same(fixedProvider, registry.Find("A"));               // a dynamic provider never replaces a fixed one
+        Assert.NotNull(registry.Find("CUSTOM_X"));
+        Assert.Equal(1, changed);
+        Assert.Equal(["a"], before.Select(p => p.Id));                // a reader keeps the snapshot it took
+
+        registry.SetDynamic([]);
+        Assert.Equal(["a"], registry.All.Select(p => p.Id));
+        Assert.Null(registry.Find("custom_x"));
+        Assert.Equal(2, changed);
+    }
+
+    [Fact]
+    public async Task Registry_resolves_to_one_instance_by_type_and_interface()
+    {
+        await using var h = await TestHost.StartAsync();
+        Assert.Same(h.Services.GetRequiredService<ProviderRegistry>(), h.Services.GetRequiredService<IProviderRegistry>());
+    }
 }
 
 internal static class SqliteTestExtensions

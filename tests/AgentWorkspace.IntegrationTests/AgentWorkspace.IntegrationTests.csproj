@@ -16,7 +16,7 @@
     <ProjectReference Include="..\..\src\AgentWorkspace.Orchestration\AgentWorkspace.Orchestration.csproj" />
     <ProjectReference Include="..\..\src\AgentWorkspace.Providers.Claude\AgentWorkspace.Providers.Claude.csproj" />
     <ProjectReference Include="..\..\src\AgentWorkspace.Providers.Codex\AgentWorkspace.Providers.Codex.csproj" />
-
+    <ProjectReference Include="..\..\src\AgentWorkspace.Providers.OpenCode\AgentWorkspace.Providers.OpenCode.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\fixtures\**\*" LinkBase="fixtures" CopyToOutputDirectory="PreserveNewest" />

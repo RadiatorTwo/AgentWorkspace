@@ -94,6 +94,7 @@
                     <TextBlock Text="PROJECT INSTRUCTIONS FOR AGENTS" Classes="section" />
                     <TextBox Text="{Binding EditInstructions}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="70" MaxHeight="160" />
                     <TextBlock Text="DISCOVERED INSTRUCTION FILES (READ-ONLY)" Classes="section" />
+                    <TextBlock Text="OpenCode sessions do not load them." Classes="dim small" TextWrapping="Wrap" />
                     <ItemsControl ItemsSource="{Binding InstructionFiles}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="infra:InstructionFile">

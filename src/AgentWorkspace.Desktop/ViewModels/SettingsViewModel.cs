@@ -4,6 +4,7 @@ using AgentWorkspace.Core.Permissions;
 using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Core.Tasks;
 using AgentWorkspace.Desktop.Services;
+using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -25,9 +26,68 @@ public sealed partial class ProviderInfoViewModel(IAgentProvider provider) : Obs
     public ObservableCollection<string> Models { get; } = [];
     [ObservableProperty] private string _status = "Not checked yet.";
     [ObservableProperty] private bool _isOk;
-    /// <summary>Until when a usage limit blocks the provider. Empty while it is free.</summary>
+    /// <summary>Until when a usage limit or an unreachable endpoint blocks the provider. Empty while it is free.</summary>
     [ObservableProperty] private string _limitText = "";
     public IReadOnlyList<ModelInfo> ModelInfos { get; set; } = [];
+}
+
+/// <summary>One custom endpoint in the editor. The stored key is held only in its encrypted form and is never shown.</summary>
+public sealed partial class CustomEndpointRow : ObservableObject
+{
+    public CustomEndpointRow() { }
+
+    public CustomEndpointRow(CustomEndpointSettings e)
+    {
+        Id = e.Id; _name = e.Name; _baseUrl = e.BaseUrl; _modelsText = string.Join(Environment.NewLine, e.Models); _enabled = e.Enabled;
+        ProtectedApiKey = e.ProtectedApiKey; _hasStoredKey = e.ProtectedApiKey.Length > 0;
+    }
+
+    /// <summary>Empty until the row is saved for the first time; fixed from then on.</summary>
+    public string Id { get; private set; } = "";
+    internal string ProtectedApiKey { get; private set; } = "";
+    /// <summary>The key typed by the user, without surrounding blanks.</summary>
+    internal string EnteredKey => (NewApiKey ?? "").Trim();
+
+    [ObservableProperty] private string _name = "";
+    [ObservableProperty] private string _baseUrl = "";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(KeyState))] private string _newApiKey = "";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(KeyState))] private bool _hasStoredKey;
+    /// <summary>Model IDs, one per line or separated by commas.</summary>
+    [ObservableProperty] private string _modelsText = "";
+    [ObservableProperty] private bool _enabled = true;
+    [ObservableProperty] private string _problem = "";
+    [ObservableProperty] private string _testResult = "";
+    [ObservableProperty] private bool _testFailed;
+    public string KeyState => EnteredKey.Length > 0 ? "will be replaced on save" : HasStoredKey ? "stored" : "not set";
+
+    partial void OnNameChanged(string value) => Problem = "";
+    partial void OnBaseUrlChanged(string value) => ConnectionChanged();
+    partial void OnNewApiKeyChanged(string value) => ConnectionChanged();
+    partial void OnModelsTextChanged(string value) => TestResult = "";
+    private void ConnectionChanged() { Problem = ""; TestResult = ""; }
+    internal void ShowTestResult(string text, bool failed) { TestFailed = failed; TestResult = text; }
+
+    /// <summary>What prevents a connection with the entered values; null when nothing does.</summary>
+    internal string? ConnectionProblem() => SettingsService.BaseUrlProblem(BaseUrl)
+        ?? (EnteredKey.Length is > 0 and < SecretRedactor.MinimumLength ? $"API key too short (minimum {SecretRedactor.MinimumLength} characters)." : null);
+
+    internal bool Validate()
+    {
+        Problem = string.IsNullOrWhiteSpace(Name) ? "A name is required." : ConnectionProblem() ?? "";
+        return Problem.Length == 0;
+    }
+
+    internal CustomEndpointSettings ToSettings(string id) => new()
+    {
+        Id = id, Name = (Name ?? "").Trim(), BaseUrl = BaseUrl.Trim().TrimEnd('/'), ProtectedApiKey = ProtectedApiKey, Enabled = Enabled,
+        Models = (ModelsText ?? "").Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal).ToList(),
+    };
+
+    internal void Saved(CustomEndpointSettings e)
+    {
+        Id = e.Id; ProtectedApiKey = e.ProtectedApiKey; HasStoredKey = e.ProtectedApiKey.Length > 0;
+        NewApiKey = "";
+    }
 }
 
 public sealed partial class PermissionRow(PermissionCategory category, PermissionLevel level, Action changed) : ObservableObject
@@ -75,6 +135,14 @@ public sealed partial class FallbackRowViewModel : ObservableObject
     partial void OnModelChanged(string value) { _owner.FillEfforts(this); _changed(); }
     partial void OnEffortChanged(string value) => _changed();
 
+    /// <summary>Lets the ComboBox select the provider again after it came back to the list. A binding skips a value it has already delivered, hence the empty one in between.</summary>
+    internal void ShowProvider()
+    {
+        var id = _providerId;
+        _providerId = ""; OnPropertyChanged(nameof(ProviderId));
+        _providerId = id; OnPropertyChanged(nameof(ProviderId));
+    }
+
     public AgentFallback ToFallback() => new(ProviderId, (Model ?? "").Trim(), (Effort ?? "").Trim());
 }
 
@@ -102,7 +170,7 @@ public sealed partial class AgentEditorItem : ObservableObject
     public ObservableCollection<string> EffortOptions { get; } = [];
     public static IReadOnlyList<AgentRoleType> RoleTypes { get; } = Enum.GetValues<AgentRoleType>();
     [ObservableProperty, NotifyPropertyChangedFor(nameof(Display))] private string _name;
-    [ObservableProperty] private string _providerId;
+    private string _providerId;
     [ObservableProperty] private string _model;
     [ObservableProperty] private string _effort;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(IsCoordinator))] private AgentRoleType _roleType;
@@ -114,9 +182,27 @@ public sealed partial class AgentEditorItem : ObservableObject
     [ObservableProperty] private string _scopeText = "Global template";
     public string Display => (IsOverride ? "↳ " : "") + Name + (IsDirty ? " *" : "");
 
+    /// <summary>The empty selection a ComboBox writes back when the provider leaves its list is ignored: the agent keeps its provider until the user picks another.</summary>
+    public string ProviderId
+    {
+        get => _providerId;
+        set
+        {
+            if (string.IsNullOrEmpty(value) || !SetProperty(ref _providerId, value)) return;
+            _owner.FillOptions(this); Touch();
+        }
+    }
+
+    /// <summary>As <see cref="FallbackRowViewModel.ShowProvider"/>.</summary>
+    internal void ShowProvider()
+    {
+        var id = _providerId;
+        _providerId = ""; OnPropertyChanged(nameof(ProviderId));
+        _providerId = id; OnPropertyChanged(nameof(ProviderId));
+    }
+
     private void Touch() { IsDirty = true; _owner.Validate(this); }
     partial void OnNameChanged(string value) => Touch();
-    partial void OnProviderIdChanged(string value) { _owner.FillOptions(this); Touch(); }
     partial void OnModelChanged(string value) { _owner.FillEfforts(this); Touch(); }
     partial void OnEffortChanged(string value) => Touch();
     partial void OnRoleTypeChanged(AgentRoleType value) => Touch();
@@ -216,24 +302,76 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly AppServices _s; private readonly MainViewModel _main;
     private readonly Dictionary<string, IReadOnlyList<ModelInfo>> _models = new();
+    private readonly CancellationTokenSource _closed = new();
+    /// <summary>The endpoint whose users were just named; removing it again goes through.</summary>
+    private CustomEndpointRow? _removalWarned;
 
     public SettingsViewModel(AppServices services, MainViewModel main)
     {
         _s = services; _main = main;
         var c = services.Settings.Current;
         _claudePath = c.ClaudePath; _claudeSettingSources = c.ClaudeSettingSources; _codexPath = c.CodexPath; _codexDisableUserMcpServers = c.CodexDisableUserMcpServers;
+        _openCodePath = c.OpenCodePath;
+        foreach (var e in c.CustomEndpoints) Endpoints.Add(new CustomEndpointRow(e));
         _globalConcurrency = c.GlobalConcurrency; _perProviderConcurrency = c.PerProviderConcurrency; _perProjectConcurrency = c.PerProjectConcurrency; _allowParallelWriters = c.AllowParallelWriters;
         _maxTasks = c.Budget.MaxTasks; _maxAttempts = c.Budget.MaxAttemptsPerTask; _maxNonProgress = c.Budget.MaxNonProgressContinuations; _maxIdenticalFailures = c.Budget.MaxIdenticalFailures;
         _taskTimeoutMinutes = c.Budget.TaskTimeoutMinutes; _taskIdleTimeoutMinutes = c.Budget.TaskIdleTimeoutMinutes;
         _theme = c.Theme; _toastsEnabled = c.ToastsEnabled; _toastSeconds = c.ToastSeconds; _toastMinSeverity = c.ToastMinSeverity;
-        foreach (var p in services.Providers.All) Providers.Add(new ProviderInfoViewModel(p));
         ProjectName = main.SelectedProject?.Name;
         services.Limits.Changed += OnProviderLimitChanged;
-        foreach (var info in Providers) UpdateLimitText(info);
+        services.Providers.Changed += OnProvidersChanged;
+        SyncProviders();
     }
 
-    /// <summary>Releases the subscription to the application-wide limit tracker; called when the settings window closes.</summary>
-    public void Dispose() => _s.Limits.Changed -= OnProviderLimitChanged;
+    /// <summary>Releases the subscriptions to application-wide services and ends a running endpoint test; called when the settings window closes.</summary>
+    public void Dispose()
+    {
+        _s.Limits.Changed -= OnProviderLimitChanged;
+        _s.Providers.Changed -= OnProvidersChanged;
+        _closed.Cancel();
+    }
+
+    /// <summary>Raised on the thread that saved the settings.</summary>
+    private void OnProvidersChanged() => _s.Pump.Post(() => { if (!_closed.IsCancellationRequested) SyncProviders(); });
+
+    /// <summary>Brings the cards and IDs in line with the registry. What is still there keeps its item.</summary>
+    private void SyncProviders()
+    {
+        var all = _s.Providers.All;
+        if (Providers.Select(i => i.Provider).SequenceEqual(all)) return;
+        Sync(Providers, all, i => i.Provider, p => { var info = new ProviderInfoViewModel(p); UpdateLimitText(info); return info; });
+        var before = ProviderIds.ToList();
+        Sync(ProviderIds, all.Select(p => p.Id).ToList(), id => id, id => id);
+        foreach (var gone in _models.Keys.Except(ProviderIds).ToList()) _models.Remove(gone);
+        RefreshAgentOptions();
+        if (before.SequenceEqual(ProviderIds)) return;
+        // A ComboBox loses its selection when the selected ID was added again or moved.
+        foreach (var a in Agents)
+        {
+            a.ShowProvider();
+            foreach (var f in a.Fallbacks) f.ShowProvider();
+        }
+    }
+
+    /// <summary>Makes <paramref name="items"/> match <paramref name="sources"/> one to one, in the same order.</summary>
+    private static void Sync<TItem, TSource>(ObservableCollection<TItem> items, IReadOnlyList<TSource> sources, Func<TItem, TSource> sourceOf, Func<TSource, TItem> create)
+    {
+        for (var i = items.Count - 1; i >= 0; i--)
+            if (!sources.Contains(sourceOf(items[i]))) items.RemoveAt(i);
+        for (var i = 0; i < sources.Count; i++)
+        {
+            var from = i;
+            while (from < items.Count && !EqualityComparer<TSource>.Default.Equals(sourceOf(items[from]), sources[i])) from++;
+            if (from == items.Count) items.Insert(i, create(sources[i]));
+            else if (from != i) items.Move(from, i);
+        }
+        while (items.Count > sources.Count) items.RemoveAt(items.Count - 1);
+    }
+
+    private void RefreshAgentOptions()
+    {
+        foreach (var a in Agents) { var dirty = a.IsDirty; FillOptions(a); Validate(a); a.IsDirty = dirty; }
+    }
 
     /// <summary>Raised on any thread; the block is read on the UI thread so that the latest state wins.</summary>
     private void OnProviderLimitChanged(string providerId) => _s.Pump.Post(() =>
@@ -242,12 +380,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     });
 
     private void UpdateLimitText(ProviderInfoViewModel info) => info.LimitText = _s.Limits.BlockedUntil(info.Provider.Id) is { } until
-        ? $"At usage limit until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
+        ? $"{(_s.Limits.BlockKind(info.Provider.Id) == ProviderBlockKind.Unreachable ? "Unreachable" : "At usage limit")} until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
 
     public ObservableCollection<ProviderInfoViewModel> Providers { get; } = [];
     public ObservableCollection<AgentEditorItem> Agents { get; } = [];
     public ObservableCollection<TeamEditorItem> Teams { get; } = [];
-    public IReadOnlyList<string> ProviderIds => _s.Providers.All.Select(p => p.Id).ToList();
+    public ObservableCollection<string> ProviderIds { get; } = [];
+    public ObservableCollection<CustomEndpointRow> Endpoints { get; } = [];
+    public const string KeysNotSupported = "API keys can only be stored on Windows.";
+    public bool CanStoreKeys => _s.Settings.CanStoreKeys;
     public static IReadOnlyList<string> Themes { get; } = ["Dark", "Light", "System"];
     public static IReadOnlyList<NotificationSeverity> Severities { get; } = Enum.GetValues<NotificationSeverity>();
     public string? ProjectName { get; }
@@ -258,6 +399,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _claudeSettingSources;
     [ObservableProperty] private string _codexPath;
     [ObservableProperty] private bool _codexDisableUserMcpServers;
+    [ObservableProperty] private string _openCodePath;
     [ObservableProperty] private decimal? _globalConcurrency;
     [ObservableProperty] private decimal? _perProviderConcurrency;
     [ObservableProperty] private decimal? _perProjectConcurrency;
@@ -320,18 +462,23 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         IsLoadingProviders = true;
         _s.Live.InvalidateModelCache();
-        foreach (var info in Providers)
+        SyncProviders();
+        foreach (var info in Providers.ToList())
         {
             string status; bool ok; IReadOnlyList<ModelInfo> models = [];
             try
             {
                 var st = await info.Provider.GetStatusAsync(CancellationToken.None);
-                ok = st.ExecutableFound && st.Authenticated != false;
+                var custom = SettingsService.IsCustomEndpoint(info.Provider.Id);
+                var unusable = SettingsService.UsesOpenCode(info.Provider.Id) && st.Error != null;
+                ok = st.ExecutableFound && st.Authenticated != false && !unusable;
                 status = !st.ExecutableFound ? "Executable not found. " + st.Error
+                    : custom || unusable ? $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}{(ok ? "" : "\nNot available — " + st.Error)}"
                     : $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}\nLogin: {(st.Authenticated == true ? st.AuthDescription ?? "authenticated" : st.Authenticated == false ? "NOT logged in — " + st.Error : "not verified")}";
                 if (ok) models = await info.Provider.ListModelsAsync(CancellationToken.None);
             }
             catch (Exception ex) { ok = false; status = "Check failed: " + ex.Message; }
+            if (!Providers.Contains(info)) continue; // replaced while it was being checked
             _models[info.Provider.Id] = models;
             _s.Pump.Post(() =>
             {
@@ -340,7 +487,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 foreach (var m in models)
                     info.Models.Add($"{m.Id}{(m.IsDefault ? "  (default)" : "")}{(m.ResolvedModel != null && m.ResolvedModel != m.Id ? "  → " + m.ResolvedModel : "")}   effort: {(m.SupportedEfforts.Count == 0 ? "not configurable" : string.Join(", ", m.SupportedEfforts))}");
                 if (ok && models.Count == 0) info.Models.Add("The provider reported no models.");
-                foreach (var a in Agents) { var dirty = a.IsDirty; FillOptions(a); Validate(a); a.IsDirty = dirty; }
+                RefreshAgentOptions();
             });
         }
         _s.Pump.Post(() => IsLoadingProviders = false);
@@ -446,9 +593,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task SaveSettings() => _s.RunAsync("Save settings", async () =>
     {
+        if (EndpointsProblem() is { } problem) { Message = problem; return; }
+        var endpoints = CollectEndpoints();
+        var providers = _s.Providers.All;
         var current = _s.Settings.Current;
         await _s.Settings.SaveAsync(current with
         {
+            OpenCodePath = OpenCodePath, CustomEndpoints = endpoints.Select(e => e.Settings).ToList(),
             ClaudePath = ClaudePath, ClaudeSettingSources = ClaudeSettingSources, CodexPath = CodexPath, CodexDisableUserMcpServers = CodexDisableUserMcpServers,
             GlobalConcurrency = (int)(GlobalConcurrency ?? 4), PerProviderConcurrency = (int)(PerProviderConcurrency ?? 3), PerProjectConcurrency = (int)(PerProjectConcurrency ?? 4), AllowParallelWriters = AllowParallelWriters,
             Budget = new WorkflowBudget
@@ -458,10 +609,87 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             },
             Theme = Theme, ToastsEnabled = ToastsEnabled, ToastSeconds = (int)(ToastSeconds ?? 8), ToastMinSeverity = ToastMinSeverity,
         });
+        foreach (var (row, saved) in endpoints) row.Saved(saved);
+        _removalWarned = null;
         _s.Pump.Post(() => Message = $"Settings saved {DateTime.Now:HH:mm:ss}. Limits apply to newly dispatched tasks; budgets to new workflows.");
         await RefreshProvidersAsync();
-        _ = _main.RefreshProvidersAsync();
+        // The registry replaces its list on a change, and the main window has then checked the providers by itself.
+        if (ReferenceEquals(providers, _s.Providers.All)) _ = _main.RefreshProvidersAsync();
     });
+
+    // ------------------------------------------------------------ custom endpoints
+
+    /// <summary>Marks the rows that cannot be saved. The settings service would drop them silently.</summary>
+    private string? EndpointsProblem()
+    {
+        var invalid = Endpoints.Where(e => !e.Validate()).ToList();
+        if (invalid.Count > 0) return "Not saved: " + string.Join("\n", invalid.Select(e => $"{(string.IsNullOrWhiteSpace(e.Name) ? "Custom endpoint" : e.Name.Trim())}: {e.Problem}"));
+        return !CanStoreKeys && Endpoints.Any(e => e.EnteredKey.Length > 0) ? KeysNotSupported : null;
+    }
+
+    private List<(CustomEndpointRow Row, CustomEndpointSettings Settings)> CollectEndpoints()
+    {
+        var taken = Endpoints.Where(e => e.Id.Length > 0).Select(e => e.Id).ToList();
+        var result = new List<(CustomEndpointRow, CustomEndpointSettings)>();
+        foreach (var row in Endpoints)
+        {
+            var id = row.Id;
+            if (id.Length == 0) taken.Add(id = SettingsService.EndpointId(row.Name, taken));
+            var settings = row.ToSettings(id);
+            result.Add((row, row.EnteredKey.Length == 0 ? settings : settings with { ProtectedApiKey = _s.Settings.ProtectKey(row.EnteredKey) }));
+        }
+        return result;
+    }
+
+    [RelayCommand]
+    private void AddEndpoint() => Endpoints.Add(new CustomEndpointRow());
+
+    /// <summary>Takes effect on save. For an endpoint in use the first call only names its users.</summary>
+    [RelayCommand]
+    private Task RemoveEndpoint(CustomEndpointRow row) => _s.RunAsync("Remove endpoint", async () =>
+    {
+        if (row.Id.Length > 0 && _removalWarned != row)
+        {
+            var users = (await _s.Agents.ListAgentsAsync()).Where(a => Uses(a.ProviderId) || a.Fallbacks.Any(f => Uses(f.ProviderId))).Select(a => a.Name).Distinct().ToList();
+            if (users.Count > 0)
+            {
+                _removalWarned = row;
+                Message = $"Still used by: {string.Join(", ", users)}. They will have no provider until you change them.";
+                return;
+            }
+        }
+        Endpoints.Remove(row);
+
+        bool Uses(string providerId) => string.Equals(providerId, row.Id, StringComparison.OrdinalIgnoreCase);
+    });
+
+    /// <summary>A result describes only the path it was made with.</summary>
+    partial void OnOpenCodePathChanged(string value) { foreach (var e in Endpoints) e.TestResult = ""; }
+
+    /// <summary>Checks the entered values without saving them. The provider and its decrypted key live only in this method.</summary>
+    [RelayCommand]
+    private async Task TestEndpoint(CustomEndpointRow row)
+    {
+        if (row.ConnectionProblem() is { } problem) { row.ShowTestResult(problem, failed: true); return; }
+        row.ShowTestResult("Testing…", failed: false);
+        string result; bool failed;
+        try
+        {
+            var id = row.Id.Length > 0 ? row.Id : SettingsService.EndpointId(row.Name ?? "", Endpoints.Select(e => e.Id));
+            var endpoint = row.ToSettings(id);
+            var provider = _s.Settings.CreateTestProvider(endpoint, row.EnteredKey, OpenCodePath);
+            var status = await provider.GetStatusAsync(_closed.Token);
+            failed = status.Error != null;
+            result = status.Error ?? status.AuthDescription ?? "";
+            // Only OpenCode's answer without models is about the server ("not authenticated"). Without a readable key, or when OpenCode itself fails, the typed models cannot be used either.
+            if (failed && endpoint.Models.Count > 0 && status is { ExecutableFound: true, Authenticated: false } && provider is not UnusableEndpointProvider)
+                result = $"Server did not list models: {result.TrimEnd('.')}. The {endpoint.Models.Count} typed models are used unverified.";
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) { result = ex.Message; failed = true; }
+        // Edited in the meantime: the result would describe other values.
+        if (row.TestResult == "Testing…") row.ShowTestResult(result, failed);
+    }
 
     // ------------------------------------------------------------ agents
 

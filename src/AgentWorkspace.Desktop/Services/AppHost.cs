@@ -6,6 +6,7 @@ using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
 using AgentWorkspace.Providers.Claude;
 using AgentWorkspace.Providers.Codex;
+using AgentWorkspace.Providers.OpenCode;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -121,8 +122,14 @@ public static class AppHost
         s.AddSingleton(pump);
         s.AddSingleton(new ClaudeProviderOptions());
         s.AddSingleton(new CodexProviderOptions());
+        s.AddSingleton(_ => new OpenCodeRunDirectory(Path.Combine(dataDirectory, "opencode")));
+        s.AddSingleton(sp => new OpenCodeProviderOptions { ConfigDirectory = sp.GetRequiredService<OpenCodeRunDirectory>().Path });
+        s.AddSingleton<ISecretProtector, DpapiSecretProtector>();
         s.AddSingleton<IAgentProvider>(sp => new ClaudeProvider(sp.GetRequiredService<ClaudeProviderOptions>(), sp.GetRequiredService<ISecretRedactor>()));
         s.AddSingleton<IAgentProvider>(sp => new CodexProvider(sp.GetRequiredService<CodexProviderOptions>(), sp.GetRequiredService<ISecretRedactor>()));
+        // The settings are resolved on use: SettingsService itself needs the registry that holds this provider.
+        s.AddSingleton<IAgentProvider>(sp => new OpenCodeProvider(sp.GetRequiredService<OpenCodeProviderOptions>(), sp.GetRequiredService<ISecretRedactor>(),
+            customIds: () => sp.GetRequiredService<SettingsService>().Current.CustomEndpoints.Select(e => e.Id).ToList()));
         s.AddSingleton(new OrchestrationOptions());
         s.AddSingleton(sp => new NotificationService(sp.GetRequiredService<IUiPump>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<INotificationStore>(), line => sp.GetRequiredService<AppLog>().Write("warning", line)));
         s.AddSingleton<INotificationSink>(sp => sp.GetRequiredService<NotificationService>());

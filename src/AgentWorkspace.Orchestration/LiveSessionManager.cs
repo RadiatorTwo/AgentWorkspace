@@ -39,7 +39,13 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
     public async Task<IReadOnlyList<ModelInfo>> GetModelsAsync(IAgentProvider provider, CancellationToken ct)
     {
         if (_modelCache.TryGetValue(provider.Id, out var cached)) return cached;
-        try { var list = await provider.ListModelsAsync(ct).ConfigureAwait(false); _modelCache[provider.Id] = list; return list; }
+        try
+        {
+            var list = await provider.ListModelsAsync(ct).ConfigureAwait(false);
+            // An empty list is not kept: the provider's endpoint may just be down.
+            if (list.Count > 0) _modelCache[provider.Id] = list;
+            return list;
+        }
         catch (ProviderException ex) when (ex.Kind is not ProviderErrorKind.ExecutableNotFound)
         {
             // Discovery is best-effort; session start still reports the real error if the provider is unusable.
@@ -74,9 +80,9 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
                 ResumeProviderSessionId = record.ProviderSessionId, IdleTimeout = idleTimeout,
             }, ct).ConfigureAwait(false);
         }
-        catch (ProviderException ex) when (ex.Kind == ProviderErrorKind.UsageLimit)
+        catch (ProviderException ex)
         {
-            limits.ReportLimitError(provider.Id);
+            ReportBlock(provider.Id, ex.Kind);
             throw;
         }
         var live = new Live(session, provider.Id, agent.Name);
@@ -134,10 +140,13 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
                 limits.Report(live.ProviderId, s);
                 break;
             case ProviderError pe:
-                if (pe.Kind == ProviderErrorKind.UsageLimit) limits.ReportLimitError(live.ProviderId);
+                var blocks = ReportBlock(live.ProviderId, pe.Kind);
                 await AppendAsync(sessionId, MessageRole.System, "error", pe.Message).ConfigureAwait(false);
-                // A task cut off by a usage limit goes on by itself: the tracker's warning and the scheduler's restart warning cover it.
-                if (taskId == null || pe.Kind != ProviderErrorKind.UsageLimit) notify.Notify(NotificationSeverity.Error, $"{live.AgentName}: {pe.Kind}", pe.Message, live.ProviderId);
+                // A task cut off by a usage limit or an unreachable provider goes on by itself: the tracker's warning and the scheduler's restart warning cover it.
+                if (taskId == null || !blocks) notify.Notify(NotificationSeverity.Error, $"{live.AgentName}: {pe.Kind}", pe.Message, live.ProviderId);
+                break;
+            case TurnCompleted { Outcome: TurnOutcome.Completed }:
+                limits.ReportReachable(live.ProviderId);
                 break;
             case UsageReported u:
                 await sessions.RecordUsageAsync(sessionId, live.ProviderId, u).ConfigureAwait(false);
@@ -167,6 +176,18 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
                     if (taskId != null && live.Approvals.IsEmpty) await TryTransitionAsync(taskId, TaskState.Running, null).ConfigureAwait(false);
                 }
                 break;
+        }
+    }
+
+    /// <summary>Blocks the provider if the error is of a kind that does.</summary>
+    /// <returns>Whether it is.</returns>
+    private bool ReportBlock(string providerId, ProviderErrorKind kind)
+    {
+        switch (kind)
+        {
+            case ProviderErrorKind.UsageLimit: limits.ReportLimitError(providerId); return true;
+            case ProviderErrorKind.Unreachable: limits.ReportUnreachable(providerId); return true;
+            default: return false;
         }
     }
 

@@ -7,6 +7,7 @@ using AgentWorkspace.Core.Tasks;
 using AgentWorkspace.Desktop.Services;
 using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
+using AgentWorkspace.Providers.OpenCode;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -62,6 +63,9 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly HashSet<string> _busy = [];
     private Dictionary<string, string> _agentNames = new();
     private bool _hooked;
+    private volatile bool _stopped;
+    /// <summary>Number of the latest provider check; an older one that is still running stops.</summary>
+    private int _providerCheck;
 
     public MainViewModel(AppServices services)
     {
@@ -150,6 +154,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     public async Task ShutdownAsync(AppSettings? layout)
     {
+        _stopped = true;
+        _s.Providers.Changed -= OnProvidersChanged;
         try
         {
             if (layout != null) await _s.Settings.SaveAsync(layout with { LastProjectId = SelectedProject?.Id, ShowLeft = ShowLeft, ShowRight = ShowRight, ShowBottom = ShowBottom });
@@ -172,8 +178,12 @@ public sealed partial class MainViewModel : ObservableObject
         e.MessageAppended += m => _events.Add(m);
         e.SessionBusyChanged += (id, busy) => _events.Add(new Busy(id, busy));
         _s.Scheduler.PausedChanged += p => _events.Add(new Paused(p));
+        _s.Providers.Changed += OnProvidersChanged;
         _s.Log.Line += l => _outputBuffer.Add(new OutputLine("", "app", l, l.Contains("[error]") || l.Contains("[critical]")));
     }
+
+    /// <summary>Raised on the thread that saved the settings.</summary>
+    private void OnProvidersChanged() => _s.Pump.Post(() => { if (!_stopped) _ = RefreshProvidersAsync(); });
 
     /// <summary>Runs on provider threads. High-frequency events are only buffered here; nothing touches the UI.</summary>
     private void OnSessionEventOffThread(SessionEventArgs e)
@@ -483,18 +493,32 @@ public sealed partial class MainViewModel : ObservableObject
     [RelayCommand]
     public async Task RefreshProvidersAsync()
     {
+        var check = Interlocked.Increment(ref _providerCheck);
         var parts = new List<string>();
         foreach (var p in _s.Providers.All)
         {
             try
             {
                 var st = await p.GetStatusAsync(CancellationToken.None);
-                if (!st.ExecutableFound) { parts.Add($"{p.DisplayName}: not found"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id); }
-                else if (st.Authenticated == false) { parts.Add($"{p.DisplayName}: not logged in"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not logged in", (st.Error ?? "") + " Log in with the provider's own CLI; this application stores no credentials.", p.Id); }
+                if (check != Volatile.Read(ref _providerCheck)) return;
+                // The status of OpenCode and of a custom endpoint says nothing about a login: whatever it reports means that the provider cannot be used.
+                if (!st.ExecutableFound || SettingsService.UsesOpenCode(p.Id) && st.Error != null)
+                {
+                    parts.Add($"{p.DisplayName}: {(st.ExecutableFound ? "not available" : "not found")}");
+                    if (await IsNeededAsync(p.Id)) _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id);
+                }
+                else if (st.Authenticated == false) { parts.Add($"{p.DisplayName}: not logged in"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not logged in", (st.Error ?? "") + " Log in with the provider's own CLI.", p.Id); }
                 else parts.Add($"{p.DisplayName} {st.Version}".Trim() + (st.Authenticated == true ? " ✓" : " (login not verified)"));
             }
             catch (Exception ex) { parts.Add($"{p.DisplayName}: error"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} status check failed", ex.Message, p.Id); }
         }
-        _s.Pump.Post(() => ProviderStatus = string.Join("   ", parts));
+        _s.Pump.Post(() => { if (check == Volatile.Read(ref _providerCheck)) ProviderStatus = string.Join("   ", parts); });
+    }
+
+    /// <summary>OpenCode is optional: a problem with it matters only once an endpoint is configured or an agent uses it.</summary>
+    private async Task<bool> IsNeededAsync(string providerId)
+    {
+        if (!SettingsService.UsesOpenCode(providerId) || _s.Settings.Current.CustomEndpoints.Count > 0) return true;
+        return (await _s.Agents.ListAgentsAsync()).Any(a => SettingsService.UsesOpenCode(a.ProviderId) || a.Fallbacks.Any(f => SettingsService.UsesOpenCode(f.ProviderId)));
     }
 }

@@ -26,6 +26,9 @@ public sealed class App : Application
             var window = new MainWindow { DataContext = vm };
             services.Dialogs = new DialogService(window);
             desktop.MainWindow = window;
+            // The container is not disposed on exit, so the run directory is released here.
+            var runDirectory = Services.GetRequiredService<OpenCodeRunDirectory>();
+            desktop.Exit += (_, _) => runDirectory.Dispose();
             // The window appears immediately; the database, recovery and providers are initialised in the background.
             _ = Task.Run(async () =>
             {

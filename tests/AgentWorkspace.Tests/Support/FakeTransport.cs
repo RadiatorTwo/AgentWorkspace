@@ -16,6 +16,8 @@ public sealed class FakeTransport : ILineTransport
     public bool HasExited { get; private set; }
     public int? ExitCode { get; private set; }
     public bool Killed { get; private set; }
+    /// <summary>The process goes on after <see cref="Kill"/>, like one that takes a moment to end.</summary>
+    public bool SurvivesKill { get; set; }
 
     public void Out(string line) => _lines.Writer.TryWrite(new ProcessLine(false, line));
     public void Err(string line) => _lines.Writer.TryWrite(new ProcessLine(true, line));
@@ -29,7 +31,7 @@ public sealed class FakeTransport : ILineTransport
         return Task.CompletedTask;
     }
 
-    public void Kill() { Killed = true; Exit(-9); }
+    public void Kill() { Killed = true; if (!SurvivesKill) Exit(-9); }
     public ValueTask DisposeAsync() { if (!HasExited) Exit(0); return ValueTask.CompletedTask; }
     public static string[] Fixture(string name) => File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "fixtures", name));
 }

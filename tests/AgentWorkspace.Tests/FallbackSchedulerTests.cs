@@ -486,6 +486,85 @@ public class FallbackSchedulerTests
         lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Error, "dev: UsageLimit", t.StateReason), Assert.Single(h.Sink.Items, i => i.Severity == NotificationSeverity.Error));
     }
 
+    /// <summary>A turn that ends because the provider's endpoint cannot be reached.</summary>
+    private static async IAsyncEnumerable<AgentEvent> UnreachableCut()
+    {
+        await Task.Yield();
+        yield return new ProviderError(ProviderErrorKind.Unreachable, "ECONNREFUSED");
+        yield return new TurnCompleted(TurnOutcome.Failed, "", "ECONNREFUSED");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unreachable_primary_moves_the_task_to_its_fallback(bool atSessionStart)
+    {
+        await using var h = await TestHost.StartAsync();
+        h.Worker.Handler = (_, _, _) => UnreachableCut();
+        if (atSessionStart) h.Worker.StartFailure = _ => new ProviderException(ProviderErrorKind.Unreachable, "ECONNREFUSED");
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2")] });
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var t = await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "A"), TaskState.Completed);
+        Assert.Equal("mockw2", await ProviderOfAsync(h, t));
+        Assert.Equal(ProviderBlockKind.Unreachable, h.Services.GetRequiredService<ProviderLimitTracker>().BlockKind("mockw"));
+        var attempts = await h.Tasks.ListAttemptsAsync(t.Id);
+        Assert.Equal([(AttemptState.Failed, true, true), (AttemptState.Completed, false, false)], attempts.Select(a => (a.State, a.LimitCut, a.UnreachableCut)));
+        Assert.Matches(@"^endpoint unreachable on mockw \(blocked until .+\)$", attempts[0].Error);
+        Assert.Contains(await h.Tasks.ListTransitionsAsync(t.Id), x => (x.From, x.To, x.Reason) == (TaskState.Running, TaskState.Queued, "restarted after endpoint unreachable on mockw"));
+        lock (h.Sink.Items)
+        {
+            Assert.DoesNotContain(h.Sink.Items, i => i.Severity == NotificationSeverity.Error);
+            Assert.Contains((NotificationSeverity.Warning, "Task restarted after unreachable provider", "A: mockw → mockw2"), h.Sink.Items);
+        }
+        var prompt = Assert.Single(Assert.Single(h.Worker2.Sessions).Prompts);
+        Assert.Contains("cut off because the provider was unreachable and may have left partial changes", prompt);
+        Assert.DoesNotContain("usage limit", prompt);
+    }
+
+    [Fact]
+    public async Task Empty_model_list_is_not_kept()
+    {
+        await using var h = await TestHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        // Three providers with one ID and 0, 1 and 2 models stand for one provider that changes.
+        MockProvider none = new("mockw"), one = new("mockw"), two = new("mockw");
+        none.Models.Clear(); two.Models.AddRange(one.Models);
+        Assert.Empty(await h.Live.GetModelsAsync(none, ct));
+        Assert.Single(await h.Live.GetModelsAsync(one, ct));
+        // A list with models is kept.
+        Assert.Single(await h.Live.GetModelsAsync(two, ct));
+    }
+
+    [Fact]
+    public async Task Unreachable_without_a_fallback_fails_after_the_cooldown_restarts()
+    {
+        await using var h = await TestHost.StartAsync(o => o.UnreachableCooldown = TimeSpan.FromMilliseconds(50));
+        h.Worker.Handler = (_, _, _) => UnreachableCut();
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var t = await h.WaitForStateAsync(await DelegateAsync(h, token, "dev", "A"), TaskState.Failed);
+        Assert.Equal("endpoint unreachable on mockw; gave up after 5 automatic restarts", t.StateReason);
+        Assert.Equal(5, t.LimitRestarts);
+        await IdleAsync(h);
+        Assert.Equal(6, h.Worker.TurnCount);
+        lock (h.Sink.Items) Assert.Equal((NotificationSeverity.Error, "dev: Unreachable", t.StateReason), Assert.Single(h.Sink.Items, i => i.Severity == NotificationSeverity.Error));
+    }
+
+    [Fact]
+    public async Task Task_waiting_for_an_unreachable_provider_says_so()
+    {
+        await using var h = await TestHost.StartAsync();
+        h.Worker.Handler = (_, _, _) => UnreachableCut();
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = await DelegateAsync(h, token, "dev", "A");
+        Assert.Equal("Provider unreachable", (await WaitReasonAsync(h, id)).Label);
+        Block(h, "mockw2", TimeSpan.FromHours(1)); // before it becomes a fallback, or the task would start there
+        await SetAgentAsync(h, h.Agent("dev") with { Fallbacks = [new("mockw2")] });
+        Block(h, "mockw2", TimeSpan.FromHours(2)); // wakes the scheduler
+        await TestHost.EventuallyAsync(() => Task.FromResult(h.Scheduler.WaitReason(id)?.Label), x => x == "All providers unreachable or at usage limit", what: "label for mixed blocks");
+        await h.Scheduler.CancelAsync(id, "not needed");
+        Assert.Contains("cut off because the provider was unreachable", (await h.Tasks.GetLatestResultAsync(id))!.Limitations);
+    }
+
     [Fact]
     public async Task Restart_guard_fails_the_task_after_five_restarts()
     {
