@@ -924,7 +924,7 @@ public class DesktopTests(HeadlessFixture ui)
                     var options = new JsonArray([.. models.Select(v => new JsonObject { ["value"] = v, ["name"] = v })]);
                     var result = m["method"]!.GetValue<string>() == "session/new"
                         ? new JsonObject { ["sessionId"] = "ses_1", ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "model", ["type"] = "select", ["currentValue"] = models.FirstOrDefault() ?? "", ["options"] = options }) }
-                        : new JsonObject();
+                        : new JsonObject { ["agentInfo"] = new JsonObject { ["version"] = "2.6.7" } };
                     t.Out(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = m["id"]!.DeepClone(), ["result"] = result }.ToJsonString());
                 },
             };
@@ -1000,6 +1000,30 @@ public class DesktopTests(HeadlessFixture ui)
             Assert.Equal("x\nVersion: 1.0\nNot available — No models from http://box/v1.", card.Status);
             Assert.False(card.IsOk);
         }
+    });
+
+    [Fact]
+    public Task Built_in_opencode_that_cannot_be_used_shows_the_reason() => ui.Run(async () =>
+    {
+        const string Reason = "OpenCode reports version '2.6.6'.";
+        MockProvider openCode = new("opencode") { Status = new(true, "x", "2.6.6", null, null, Reason) };
+        await using var shell = await StartAsync(show: false, openCode);
+        using var settings = await OpenSettingsAsync(shell);
+        var card = settings.Providers.First(p => p.Provider.Id == "opencode");
+        Assert.Equal("x\nVersion: 2.6.6\nNot available — " + Reason, card.Status);
+        Assert.False(card.IsOk);
+
+        await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_oc", Name = "Uses it", ProviderId = "opencode" });
+        await shell.Vm.RefreshProvidersAsync();
+        await HeadlessFixture.Until(() => shell.S.Notifications.Center.Any(n => n.Source == "opencode" && n.Detail == Reason), what: "warning");
+        Assert.Contains("Mock opencode: not available", shell.Vm.ProviderStatus);
+
+        // Without a problem the card is that of a provider with a login, as before.
+        openCode.Status = new(true, "x", "2.6.7", true, "3 models", null);
+        await settings.RefreshProvidersAsync();
+        await HeadlessFixture.Until(() => !settings.IsLoadingProviders, what: "refresh");
+        Assert.Equal("x\nVersion: 2.6.7\nLogin: 3 models", card.Status);
+        Assert.True(card.IsOk);
     });
 
     [Fact]

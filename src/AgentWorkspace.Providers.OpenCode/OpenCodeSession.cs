@@ -17,6 +17,8 @@ public sealed class OpenCodeSession : IAgentSession
 
     /// <summary>The generated config asks for permission only on this agent.</summary>
     private const string Agent = "build";
+    /// <summary>The version the adapter's protections were checked with. An older one may not know them, above all the switch for project configuration.</summary>
+    private static readonly Version MinimumVersion = new(2, 6, 7);
     private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(60);
 
     private readonly AcpRpc _rpc;
@@ -68,11 +70,9 @@ public sealed class OpenCodeSession : IAgentSession
     /// <param name="modelValue">Value of OpenCode's <c>model</c> option (<c>provider/model</c>); empty takes the endpoint's first model, or keeps OpenCode's choice without an endpoint.</param>
     /// <param name="configPath">The config file the process was started with. The session deletes it when it is disposed.</param>
     /// <param name="endpoint">The custom endpoint whose models are the only ones this session may use; null for the built-in provider.</param>
-    /// <param name="modelWait">How long the endpoint's models may take to appear.</param>
-    /// <param name="cancelGrace">How long OpenCode may take to end a turn cancelled because of a usage limit.</param>
-    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, OpenCodeEndpoint? endpoint, TimeSpan modelWait, TimeSpan cancelGrace, ISecretRedactor redactor, CancellationToken ct)
+    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, OpenCodeEndpoint? endpoint, OpenCodeProviderOptions providerOptions, ISecretRedactor redactor, CancellationToken ct)
     {
-        var session = new OpenCodeSession(rpc, o, configPath, cancelGrace, redactor);
+        var session = new OpenCodeSession(rpc, o, configPath, providerOptions.CancelGrace, redactor);
         await InitializeAsync(rpc, redactor, ct).ConfigureAwait(false);
 
         var servers = new JsonArray();
@@ -112,9 +112,13 @@ public sealed class OpenCodeSession : IAgentSession
 
         if (AgentOf(options) != Agent && OptionValues(ConfigOption(options, "mode")).Any(v => v.Value == Agent)) await SetAsync("mode", Agent).ConfigureAwait(false);
         RequireAgent(AgentOf(options));
-        if (endpoint != null) options = await session._updates.WaitForModelsAsync(options, endpoint, modelValue, modelWait, ct).ConfigureAwait(false);
-        if (modelValue.Length == 0 && endpoint != null)
-            modelValue = OptionValues(ConfigOption(options, "model")).Select(v => v.Value).FirstOrDefault(endpoint.Owns) ?? throw new ProviderException(ProviderErrorKind.ModelUnavailable, endpoint.NoModels);
+        if (endpoint != null)
+        {
+            options = await session._updates.WaitForModelsAsync(options, endpoint, modelValue, providerOptions.ModelWait, ct).ConfigureAwait(false);
+            var first = OptionValues(ConfigOption(options, "model")).Select(v => v.Value).FirstOrDefault(endpoint.Owns)
+                ?? throw await OpenCodeEndpointCheck.WhyNoModelsAsync(endpoint, modelValue, providerOptions.EndpointTimeout, redactor, ct).ConfigureAwait(false);
+            if (modelValue.Length == 0) modelValue = first;
+        }
         if (modelValue.Length > 0)
         {
             if (!OptionValues(ConfigOption(options, "model")).Any(v => v.Value == modelValue))
@@ -135,10 +139,28 @@ public sealed class OpenCodeSession : IAgentSession
         return session;
     }
 
-    internal static Task InitializeAsync(AcpRpc rpc, ISecretRedactor redactor, CancellationToken ct) => CallAsync(rpc, "initialize", new JsonObject
+    /// <summary>Fails closed on an OpenCode that is older than <see cref="MinimumVersion"/> or does not say.</summary>
+    internal static async Task InitializeAsync(AcpRpc rpc, ISecretRedactor redactor, CancellationToken ct)
     {
-        ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(), ["clientInfo"] = new JsonObject { ["name"] = "agentworkspace", ["version"] = "0.1.0" },
-    }, redactor, ct);
+        var result = await CallAsync(rpc, "initialize", new JsonObject
+        {
+            ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(), ["clientInfo"] = new JsonObject { ["name"] = "agentworkspace", ["version"] = "0.1.0" },
+        }, redactor, ct).ConfigureAwait(false);
+        string version;
+        try { version = OpenCodeEventMapper.Str(OpenCodeEventMapper.Prop(result, "agentInfo"), "version"); }
+        // A string that is not valid Unicode.
+        catch (InvalidOperationException) { version = ""; }
+        if (!IsSupported(version))
+            throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, (version.Length == 0 ? "OpenCode reports no version." : $"OpenCode reports version '{redactor.Redact(version)}'.") +
+                $" Version {MinimumVersion} or later is needed: an older one may not know the settings that make it ask for permission. Update OpenCode.");
+    }
+
+    /// <summary>A pre-release counts as older than its release.</summary>
+    private static bool IsSupported(string reported)
+    {
+        var version = reported.TrimStart('v').Split('+')[0];
+        return Version.TryParse(version.Split('-')[0], out var v) && (v > MinimumVersion || v == MinimumVersion && !version.Contains('-'));
+    }
 
     /// <summary>A request outside a turn. Failures become a <see cref="ProviderException"/> whose text is redacted; the original is not attached, since it is not.</summary>
     internal static async Task<JsonElement> CallAsync(AcpRpc rpc, string method, JsonObject p, ISecretRedactor redactor, CancellationToken ct)

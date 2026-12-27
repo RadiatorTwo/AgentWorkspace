@@ -99,8 +99,8 @@ fall back, but their limit events block the provider for worker dispatch.
   cooldown only if the provider has no unexpired block, so it never overruns a known reset time. A "not reached" status clears the block of
   its own scope (rate limit window or bucket) and the blocks of that provider that were derived from message text or errors. Blocks live in
   memory only and are lost on restart. Expiry is re-checked against the clock at least once a minute and wakes the scheduler.
-* **Unreachable block**: a turn that ends because the provider's endpoint cannot be reached (`ProviderErrorKind.Unreachable`, reported only by the OpenCode
-  adapter) blocks the provider for 5 minutes, unless it is blocked already. The next completed turn on it clears this block; usage limits stay. Everything below
+* **Unreachable block**: a session that cannot start, or a turn that ends, because the provider's endpoint cannot be reached (`ProviderErrorKind.Unreachable`, reported
+  only by the OpenCode adapter) blocks the provider for 5 minutes, unless it is blocked already. The next completed turn on it clears this block; usage limits stay. Everything below
   applies to it as to a usage limit: the task moves to the next usable entry or waits, and the restart counts towards the same maximum. The block, the cut-off
   attempt, the notification and the worker prompt say "unreachable" instead of "usage limit".
 * Entry selection (`FallbackSelector`, on every dispatch): the first entry, primary first, whose provider can enforce the agent's permissions

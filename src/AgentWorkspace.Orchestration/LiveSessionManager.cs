@@ -39,7 +39,13 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
     public async Task<IReadOnlyList<ModelInfo>> GetModelsAsync(IAgentProvider provider, CancellationToken ct)
     {
         if (_modelCache.TryGetValue(provider.Id, out var cached)) return cached;
-        try { var list = await provider.ListModelsAsync(ct).ConfigureAwait(false); _modelCache[provider.Id] = list; return list; }
+        try
+        {
+            var list = await provider.ListModelsAsync(ct).ConfigureAwait(false);
+            // An empty list is not kept: the provider's endpoint may just be down.
+            if (list.Count > 0) _modelCache[provider.Id] = list;
+            return list;
+        }
         catch (ProviderException ex) when (ex.Kind is not ProviderErrorKind.ExecutableNotFound)
         {
             // Discovery is best-effort; session start still reports the real error if the provider is unusable.

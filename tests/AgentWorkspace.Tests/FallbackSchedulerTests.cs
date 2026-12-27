@@ -522,6 +522,20 @@ public class FallbackSchedulerTests
     }
 
     [Fact]
+    public async Task Empty_model_list_is_not_kept()
+    {
+        await using var h = await TestHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        // Three providers with one ID and 0, 1 and 2 models stand for one provider that changes.
+        MockProvider none = new("mockw"), one = new("mockw"), two = new("mockw");
+        none.Models.Clear(); two.Models.AddRange(one.Models);
+        Assert.Empty(await h.Live.GetModelsAsync(none, ct));
+        Assert.Single(await h.Live.GetModelsAsync(one, ct));
+        // A list with models is kept.
+        Assert.Single(await h.Live.GetModelsAsync(two, ct));
+    }
+
+    [Fact]
     public async Task Unreachable_without_a_fallback_fails_after_the_cooldown_restarts()
     {
         await using var h = await TestHost.StartAsync(o => o.UnreachableCooldown = TimeSpan.FromMilliseconds(50));

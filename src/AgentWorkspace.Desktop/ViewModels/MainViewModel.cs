@@ -501,8 +501,8 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 var st = await p.GetStatusAsync(CancellationToken.None);
                 if (check != Volatile.Read(ref _providerCheck)) return;
-                // A custom endpoint has no login: whatever its status reports means that it cannot be used.
-                if (!st.ExecutableFound || SettingsService.IsCustomEndpoint(p.Id) && st.Error != null)
+                // The status of OpenCode and of a custom endpoint says nothing about a login: whatever it reports means that the provider cannot be used.
+                if (!st.ExecutableFound || SettingsService.UsesOpenCode(p.Id) && st.Error != null)
                 {
                     parts.Add($"{p.DisplayName}: {(st.ExecutableFound ? "not available" : "not found")}");
                     if (await IsNeededAsync(p.Id)) _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id);
@@ -518,9 +518,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <summary>OpenCode is optional: a problem with it matters only once an endpoint is configured or an agent uses it.</summary>
     private async Task<bool> IsNeededAsync(string providerId)
     {
-        if (!UsesOpenCode(providerId) || _s.Settings.Current.CustomEndpoints.Count > 0) return true;
-        return (await _s.Agents.ListAgentsAsync()).Any(a => UsesOpenCode(a.ProviderId) || a.Fallbacks.Any(f => UsesOpenCode(f.ProviderId)));
-
-        static bool UsesOpenCode(string id) => string.Equals(id, OpenCodeProvider.ProviderId, StringComparison.OrdinalIgnoreCase) || SettingsService.IsCustomEndpoint(id);
+        if (!SettingsService.UsesOpenCode(providerId) || _s.Settings.Current.CustomEndpoints.Count > 0) return true;
+        return (await _s.Agents.ListAgentsAsync()).Any(a => SettingsService.UsesOpenCode(a.ProviderId) || a.Fallbacks.Any(f => SettingsService.UsesOpenCode(f.ProviderId)));
     }
 }

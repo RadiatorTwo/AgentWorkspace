@@ -171,8 +171,13 @@ The adapter backs two kinds of providers:
 Sequence: `initialize` → `session/new` (or `session/resume`) → `session/set_config_option` (`mode` if needed, `model`, `effort`) → `session/prompt` … answer
 with `stopReason` and `usage`.
 
-* `session/new` can answer before OpenCode knows the models of a custom endpoint. The adapter waits up to 10 seconds for them, then fails with
-  `ModelUnavailable`. It never runs a custom endpoint on a model of another provider.
+* **Minimum version 2.6.7.** `initialize` reports the version. If it is missing, unreadable or older, no session starts (`PolicyUnenforceable`) and the provider
+  status shows the reason: an older OpenCode may not know the settings that make it ask. A newer one is accepted, but its number does not show whether these
+  settings still work the same way; only 2.6.7 was run.
+* `session/new` can answer before OpenCode knows the models of a custom endpoint. The adapter waits up to 10 seconds for them. If there are none, OpenCode gives no
+  reason, so the application itself sends one `GET {base URL}/models` with the key (5 seconds at most, no redirects) and fails the start with what it finds: no
+  connection or no answer is `Unreachable`, 401 and 403 are `AuthenticationRequired`, anything else is `ModelUnavailable`.
+  It never runs a custom endpoint on a model of another provider.
 * The role prompt is a text block with audience `assistant` in front of the first prompt. It reaches the model as a separate message.
 * Resume uses a new process with the stored session ID; the model gets the earlier exchange.
 * The cost of a turn is the difference between two session totals. The first turn after a resume therefore has none.
@@ -194,8 +199,9 @@ configuration is still loaded.
 
 Order in the 2.6.7 binary, later entries win for agent rules: remote organisation configuration, user configuration, `OPENCODE_CONFIG`, project `opencode.json`
 files, project `.opencode` directories, the user's per-project overlay (experimental), `OPENCODE_CONFIG_CONTENT`, system configuration (`ProgramData\opencode`, registry policy).
-The switch removes the project's entries and the overlay. The last two still come after the generated file: whoever sets them on this machine can change the
-session's rules. The order is read in the binary; run were only the project's files and `OPENCODE_CONFIG_CONTENT`, which won over a project rule.
+The switch removes the project's entries and the overlay. An `OPENCODE_CONFIG_CONTENT` in the application's own environment is not passed on to OpenCode; without that, an
+allow-all in it ran a shell command without a request. The system configuration still comes after the generated file: whoever can change it on this machine can
+change the session's rules. The order is read in the binary; run were only the project's files and `OPENCODE_CONFIG_CONTENT`.
 
 ### Permission enforcement (OpenCode)
 
@@ -234,7 +240,7 @@ What this means in use:
 **A project cannot override the allowlist** in 2.6.7, because its configuration is not loaded. Tested with an allow-all rule for the `build` agent in `opencode.json`,
 `.opencode/opencode.json` and `.opencode/agents/build.md`: a shell command still asks the host, and Code Mode is not offered. Without the switch each of the three
 ran the command without a request, and a read-only session could run Code Mode scripts. An OpenCode version that does not know the switch would have this gap
-again; the adapter does not check the version.
+again. Versions before 2.6.7 are therefore refused; a later version that drops or renames the switch would not be noticed.
 
 ### Custom endpoints
 
@@ -245,6 +251,7 @@ API keys:
 
 * A key is stored encrypted with Windows DPAPI for the current user. On other systems saving a key is refused.
 * The key goes to OpenCode only in the environment of the `opencode acp` process (`AGENTWORKSPACE_KEY_…`), not in arguments and not in the config file.
+* The application itself sends the key only to the endpoint, in the `Authorization` header of the one request that finds out why a session got no models.
 * **The agent can read it.** Every shell command the agent runs inherits that environment. An agent with Commands and Network allowed can therefore leak the key.
 * The key is replaced by `[REDACTED]` in messages, tool input and output, approval requests, errors and diagnostics, not in file paths, tool names and the raw
   usage JSON.
@@ -259,7 +266,9 @@ API keys:
 | 401 | `AuthenticationRequired` (403 is treated the same, **NOT VERIFIED**) |
 | 404 or an unknown model | `ModelUnavailable` (**NOT VERIFIED**, unit test only) |
 | 429 | `UsageLimit`, with the reset time from `retry-after` |
-| not reachable | `Unreachable`, after OpenCode's own retries (more than 80 seconds in the test) |
+| not reachable during a turn | `Unreachable`, after OpenCode's own retries (more than 80 seconds in the test) |
+| not reachable when a session starts | `Unreachable`, after the wait for the models. With typed model IDs OpenCode offers those, so it should show only in the first turn (**NOT VERIFIED**) |
+| 401 or 403 for the model list when a session starts | `AuthenticationRequired` (403: unit test only) |
 
 OpenCode waits out a 429 by itself and reports only a retry notice. The adapter cancels the turn at the first notice, so that a fallback can take over; the
 session stays usable. If OpenCode does not end the turn within 15 seconds, the adapter ends the turn and the process (unit test only; the real one answered
@@ -298,7 +307,7 @@ the test process, and gives OpenCode its own data and configuration directories.
 | `ClaudeRealTests`: status + model discovery; streamed chat + resume; interrupt (session stays usable); Ask policy → approval → denial prevents the write; approved write observed + Deny policy removes the tool | 5 / 5 passed |
 | `CodexRealTests`: status + model discovery; streamed chat + resume; interrupt; read-only policy prevents writes even with user MCP servers configured; writer policy allows a workspace write and the file change is observed | 5 / 5 passed |
 | `RealDelegationTests` (real Claude coordinator → orchestrator MCP → real Codex worker writes a file → result delivered → `complete_workflow`) | 1 / 1 passed |
-| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 33 / 33 passed |
+| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 37 / 37 passed |
 
 What the tests in `RealOpenCodeTests` show:
 
@@ -309,6 +318,7 @@ What the tests in `RealOpenCodeTests` show:
 | Built-in provider (isolated configuration, fake model) | `Built_in_provider_uses_the_models_of_the_users_configuration_and_still_asks` |
 | Host approvals, writes, file operations | `Write_and_shell_ask_the_host_and_a_rejection_holds`, `Allowed_write_is_observed_and_a_read_only_session_writes_nothing` |
 | Policy entries | `Denied_tools_fail_without_a_request_and_the_turn_goes_on`, `Denied_git_commands_fail_without_a_request_although_commands_are_allowed` |
+| An inherited `OPENCODE_CONFIG_CONTENT` cannot loosen the rules | `Inherited_configuration_content_does_not_silence_ask` |
 | Project configuration cannot loosen the rules | `Project_config_does_not_lift_a_denial`, `Project_config_does_not_silence_ask`, `Project_config_does_not_bring_code_mode_back_in_a_read_only_session` |
 | What of the project is not loaded | `Project_configuration_is_not_loaded` |
 | Session directories | `Write_is_judged_by_the_session_directories` |
@@ -317,7 +327,7 @@ What the tests in `RealOpenCodeTests` show:
 | Leaving the `build` agent | `Leaving_the_build_agent_ends_the_session` |
 | Interrupt, resume | `Interrupt_ends_a_waiting_turn_and_the_session_stays_usable`, `Resume_in_a_new_process_continues_the_conversation` |
 | Orchestrator MCP | `Orchestrator_tool_arrives_under_its_own_name_and_reaches_the_server` |
-| Errors | `Refused_key_is_reported_as_missing_authentication`, `Rate_limit_ends_the_turn_as_a_usage_limit`, `Stopped_endpoint_is_reported_as_unreachable` |
+| Errors | `Refused_key_is_reported_as_missing_authentication`, `Rate_limit_ends_the_turn_as_a_usage_limit`, `Stopped_endpoint_is_reported_as_unreachable`, `Endpoint_that_is_down_at_the_start_is_reported_as_unreachable`, `Refused_key_is_reported_when_the_session_starts` |
 | API key | `Key_is_in_no_event_although_a_command_prints_it` |
 
 Recorded, redacted protocol transcripts from these sessions are used as fixtures for the deterministic adapter tests (`tests/fixtures`).

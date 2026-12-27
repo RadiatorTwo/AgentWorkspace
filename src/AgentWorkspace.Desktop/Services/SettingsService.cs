@@ -142,6 +142,8 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
             ? "Enter the URL without user name, password, query (?) or fragment (#). The API key has its own field." : null;
     }
 
+    /// <summary>The built-in OpenCode provider or a custom endpoint.</summary>
+    public static bool UsesOpenCode(string providerId) => string.Equals(providerId, OpenCodeProvider.ProviderId, StringComparison.OrdinalIgnoreCase) || IsCustomEndpoint(providerId);
     public static bool IsCustomEndpoint(string providerId) => providerId.StartsWith(EndpointIdPrefix, StringComparison.OrdinalIgnoreCase);
 
     public bool CanStoreKeys => protector.IsSupported;

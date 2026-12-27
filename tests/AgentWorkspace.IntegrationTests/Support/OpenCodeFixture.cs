@@ -62,6 +62,7 @@ public sealed class OpenCodeFixture : IAsyncDisposable
     private OpenCodeEndpoint Endpoint(string id) => new(id, "Fake", Fake.BaseUrl, FakeOpenAiEndpoint.Key, []);
 
     public OpenCodeProvider Provider() => Provider(Endpoint(EndpointId));
+    public OpenCodeProvider ProviderWithKey(string key) => Provider(Endpoint(EndpointId) with { ApiKey = key });
 
     /// <summary>The built-in provider. Its user configuration, which is the fixture's too, holds the fake endpoint as <see cref="UserProviderId"/>.</summary>
     public OpenCodeProvider BuiltInProvider()

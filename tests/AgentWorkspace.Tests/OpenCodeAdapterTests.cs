@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Permissions;
@@ -269,6 +271,8 @@ public class OpenCodeAdapterTests
         public Action<string, JsonNode, FakeOpenCode>? OnAnswer { get; set; }
         public Action<FakeOpenCode>? OnCancel { get; set; }
         public string? FailNewSession { get; init; }
+        /// <summary>The answer to <c>initialize</c>.</summary>
+        public string Initialized { get; init; } = """{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"2.6.7"}}""";
         /// <summary>Answers a model change without applying it.</summary>
         public bool IgnoreModel { get; init; }
         /// <summary>Runs after a config option was set and answered; gets its id.</summary>
@@ -282,7 +286,7 @@ public class OpenCodeAdapterTests
             switch (m["method"]?.GetValue<string>())
             {
                 case null: if (m["result"] is { } answer) OnAnswer?.Invoke(id!, answer, this); break;
-                case "initialize": Result(id!, """{"protocolVersion":1}"""); break;
+                case "initialize": Result(id!, Initialized); break;
                 case "session/new":
                     if (FailNewSession != null) Error(id!, FailNewSession); else Result(id!, "{\"sessionId\":\"ses_test\"," + Options()[1..]);
                     if (LateModels != null) { Models = LateModels; UpdateOptions(); }
@@ -337,8 +341,8 @@ public class OpenCodeAdapterTests
 
     // "dotnet" stands in for the executable: it is on the PATH of every machine that runs these tests, and the transport is fake.
     private static OpenCodeProvider Provider(FakeOpenCode server, OpenCodeEndpoint? endpoint = null, Func<IReadOnlyCollection<string>>? customIds = null,
-        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null, TimeSpan? modelWait = null, TimeSpan? cancelGrace = null) =>
-        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir, ModelWait = modelWait ?? TimeSpan.FromMilliseconds(50), CancelGrace = cancelGrace ?? TimeSpan.FromSeconds(15) }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
+        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null, TimeSpan? modelWait = null, TimeSpan? cancelGrace = null, TimeSpan? endpointTimeout = null) =>
+        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir, ModelWait = modelWait ?? TimeSpan.FromMilliseconds(50), CancelGrace = cancelGrace ?? TimeSpan.FromSeconds(15), EndpointTimeout = endpointTimeout ?? TimeSpan.FromSeconds(30) }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
 
     private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, Func<AgentEvent, Task>? on = null, string prompt = "hi")
     {
@@ -440,6 +444,16 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
+    public async Task Start_removes_inherited_configuration_that_would_override_the_generated_one()
+    {
+        ProcessHostOptions? started = null;
+        await using var s = await Provider(new FakeOpenCode(), onStart: o => started = o).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        // Null removes the variable from what the child inherits.
+        Assert.True(started!.Environment.TryGetValue("OPENCODE_CONFIG_CONTENT", out var value));
+        Assert.Null(value);
+    }
+
+    [Fact]
     public async Task Processes_of_the_same_session_do_not_share_a_config_file()
     {
         // A closing session and its restart overlap; so can two starts.
@@ -503,8 +517,9 @@ public class OpenCodeAdapterTests
         var server = new FakeOpenCode { Models = ["ollama/gemma4:26b", "opencode/big-pickle", "custom_m/org/model", "custom_m/fake-coder"] };
         await using (await Provider(server, Endpoint).StartSessionAsync(Opts(), ct)) Assert.Equal(["model=custom_m/org/model"], server.SetOptions());
 
-        var none = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { Models = ["ollama/gemma4:26b", "custom_m2/x"] }, Endpoint).StartSessionAsync(Opts(), ct));
-        Assert.Equal((ProviderErrorKind.ModelUnavailable, "No models from http://localhost:1/v1. Check the URL and the API key."), (none.Kind, none.Message));
+        using var empty = new ModelsEndpoint(200);
+        var none = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { Models = ["ollama/gemma4:26b", "custom_m2/x"] }, empty.Endpoint).StartSessionAsync(Opts(), ct));
+        Assert.Equal((ProviderErrorKind.ModelUnavailable, $"No models from {empty.Endpoint.BaseUrl}. Check the URL and the API key."), (none.Kind, none.Message));
 
         var ignored = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { IgnoreModel = true }, Endpoint).StartSessionAsync(Opts() with { Model = "fake-coder" }, ct));
         Assert.Equal(ProviderErrorKind.ModelUnavailable, ignored.Kind);
@@ -512,6 +527,143 @@ public class OpenCodeAdapterTests
         // The built-in provider keeps the model OpenCode has chosen.
         var builtIn = new FakeOpenCode();
         await using (await Provider(builtIn).StartSessionAsync(Opts(), ct)) Assert.Empty(builtIn.SetOptions());
+    }
+
+    /// <summary>An endpoint on localhost that answers every request with one status. Keeps what was asked.</summary>
+    private sealed class ModelsEndpoint : IDisposable
+    {
+        private readonly HttpListener _listener = new();
+        public OpenCodeEndpoint Endpoint { get; }
+        /// <summary>Method, path and Authorization header of each request.</summary>
+        public List<string> Requests { get; } = [];
+
+        public ModelsEndpoint(int status, string key = Key)
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start(); var port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
+            Endpoint = new("custom_m", "M", $"http://127.0.0.1:{port}/v1", key, []);
+            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            _listener.Start();
+            _ = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    HttpListenerContext c;
+                    try { c = await _listener.GetContextAsync(); } catch (Exception) { return; } // stopped
+                    lock (Requests) Requests.Add($"{c.Request.HttpMethod} {c.Request.Url!.AbsolutePath} {c.Request.Headers["Authorization"] ?? "none"}");
+                    c.Response.StatusCode = status;
+                    if (status is >= 300 and < 400) c.Response.RedirectLocation = Endpoint.BaseUrl + "/elsewhere";
+                    c.Response.Close();
+                }
+            });
+        }
+
+        public void Dispose() => _listener.Abort();
+    }
+
+    private static async Task<ProviderException> StartWithoutModelsAsync(OpenCodeEndpoint endpoint, string model = "", TimeSpan? timeout = null)
+    {
+        var server = new FakeOpenCode { Models = ["ollama/gemma4:26b"] };
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(server, endpoint, endpointTimeout: timeout).StartSessionAsync(Opts() with { Model = model }, TestContext.Current.CancellationToken));
+        Assert.True(server.Transport.HasExited);
+        Assert.DoesNotContain(Key, ex.ToString());
+        Assert.Contains(endpoint.BaseUrl, ex.Message);
+        return ex;
+    }
+
+    [Theory]
+    [InlineData(401, ProviderErrorKind.AuthenticationRequired)]
+    [InlineData(403, ProviderErrorKind.AuthenticationRequired)]
+    [InlineData(200, ProviderErrorKind.ModelUnavailable)]
+    [InlineData(302, ProviderErrorKind.ModelUnavailable)]
+    [InlineData(404, ProviderErrorKind.ModelUnavailable)]
+    [InlineData(500, ProviderErrorKind.ModelUnavailable)]
+    public async Task Endpoint_without_models_is_asked_once_for_the_reason(int status, ProviderErrorKind kind)
+    {
+        foreach (var model in new[] { "", "fake-coder" })
+        {
+            using var server = new ModelsEndpoint(status);
+            var ex = await StartWithoutModelsAsync(server.Endpoint, model);
+            Assert.Equal(kind, ex.Kind);
+            if (kind == ProviderErrorKind.ModelUnavailable && model.Length > 0) Assert.Contains("'custom_m/fake-coder'", ex.Message);
+            Assert.Equal(["GET /v1/models Bearer " + Key], server.Requests);
+        }
+    }
+
+    [Fact]
+    public async Task Endpoint_that_is_down_or_does_not_answer_is_unreachable()
+    {
+        var stopped = new ModelsEndpoint(200);
+        stopped.Dispose();
+        foreach (var model in new[] { "", "fake-coder" }) Assert.Equal(ProviderErrorKind.Unreachable, (await StartWithoutModelsAsync(stopped.Endpoint, model)).Kind);
+
+        // Takes the connection and never answers.
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        var endpoint = Endpoint with { BaseUrl = $"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}/v1" };
+        Assert.Equal(ProviderErrorKind.Unreachable, (await StartWithoutModelsAsync(endpoint, timeout: TimeSpan.FromMilliseconds(300))).Kind);
+    }
+
+    [Fact]
+    public async Task Endpoint_check_sends_no_header_without_a_key_and_nothing_for_a_key_that_fits_no_header()
+    {
+        using var open = new ModelsEndpoint(200, key: "");
+        Assert.Equal(ProviderErrorKind.ModelUnavailable, (await StartWithoutModelsAsync(open.Endpoint)).Kind);
+        Assert.Equal(["GET /v1/models none"], open.Requests);
+
+        // Not "unreachable": a restart would not change it.
+        using var server = new ModelsEndpoint(200, key: "sekret\u2013123");
+        Assert.Equal(ProviderErrorKind.ModelUnavailable, (await StartWithoutModelsAsync(server.Endpoint)).Kind);
+        Assert.Empty(server.Requests);
+    }
+
+    [Fact]
+    public async Task Cancelling_the_start_cancels_the_endpoint_check()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var endpoint = Endpoint with { BaseUrl = $"http://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}/v1" };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Provider(new FakeOpenCode { Models = [] }, endpoint).StartSessionAsync(Opts(), cts.Token));
+    }
+
+    [Theory]
+    [InlineData("""{"protocolVersion":1}""", "no version")]
+    [InlineData("""{"agentInfo":{"version":7}}""", "no version")]
+    [InlineData("""{"agentInfo":{"version":"2.6\ud800"}}""", "no version")]
+    [InlineData("""{"agentInfo":{"version":"local"}}""", "'local'")]
+    [InlineData("""{"agentInfo":{"version":"1.99.99"}}""", "'1.99.99'")]
+    [InlineData("""{"agentInfo":{"version":"2.6.6"}}""", "'2.6.6'")]
+    [InlineData("""{"agentInfo":{"version":"2.6.7-beta.1"}}""", "'2.6.7-beta.1'")]
+    public async Task OpenCode_older_than_the_checked_version_is_refused(string initialized, string named)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        foreach (var resume in new[] { null, "ses_old" })
+        {
+            var server = new FakeOpenCode { Initialized = initialized };
+            var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(server).StartSessionAsync(Opts() with { ResumeProviderSessionId = resume }, ct));
+            Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex.Kind);
+            Assert.Contains(named, ex.Message); Assert.Contains("2.6.7", ex.Message);
+            Assert.Single(server.Transport.Written);
+        }
+        var status = await Provider(new FakeOpenCode { Initialized = initialized }).GetStatusAsync(ct);
+        Assert.Contains(named, status.Error);
+        Assert.NotEmpty(status.Version!);
+        Assert.NotEqual(true, status.Authenticated);
+    }
+
+    [Theory]
+    [InlineData("2.6.7")]
+    [InlineData("v2.6.7")]
+    [InlineData("2.6.7+build.5")]
+    [InlineData("2.6.8")]
+    [InlineData("2.7.0-beta.1")]
+    [InlineData("3.0.0")]
+    public async Task OpenCode_from_the_checked_version_on_is_accepted(string version)
+    {
+        var server = new FakeOpenCode { Initialized = $$$"""{"agentInfo":{"version":"{{{version}}}"}}""" };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
     }
 
     [Fact]

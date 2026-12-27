@@ -470,9 +470,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             {
                 var st = await info.Provider.GetStatusAsync(CancellationToken.None);
                 var custom = SettingsService.IsCustomEndpoint(info.Provider.Id);
-                ok = st.ExecutableFound && st.Authenticated != false && !(custom && st.Error != null);
+                var unusable = SettingsService.UsesOpenCode(info.Provider.Id) && st.Error != null;
+                ok = st.ExecutableFound && st.Authenticated != false && !unusable;
                 status = !st.ExecutableFound ? "Executable not found. " + st.Error
-                    : custom ? $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}{(ok ? "" : "\nNot available — " + st.Error)}"
+                    : custom || unusable ? $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}{(ok ? "" : "\nNot available — " + st.Error)}"
                     : $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}\nLogin: {(st.Authenticated == true ? st.AuthDescription ?? "authenticated" : st.Authenticated == false ? "NOT logged in — " + st.Error : "not verified")}";
                 if (ok) models = await info.Provider.ListModelsAsync(CancellationToken.None);
             }

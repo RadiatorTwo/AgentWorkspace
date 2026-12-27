@@ -14,6 +14,8 @@ public sealed class OpenCodeProviderOptions
     public string ConfigDirectory { get; set; } = "";
     /// <summary>How long a custom endpoint's models may take to appear after a session has started.</summary>
     public TimeSpan ModelWait { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>How long a custom endpoint may take to answer when it is asked why it offers no models.</summary>
+    public TimeSpan EndpointTimeout { get; set; } = TimeSpan.FromSeconds(5);
     /// <summary>How long OpenCode may take to end a turn that the adapter cancelled because of a usage limit.</summary>
     public TimeSpan CancelGrace { get; set; } = TurnPump.InterruptGrace;
 }
@@ -59,6 +61,8 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
             // Project configuration is applied after the file above and could replace its rules for the build agent.
             // 2.6.7 reads the first name and falls back to the second, so a value the user set for the first must not win.
             ["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1", ["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1",
+            // Applied after the file as well. Null keeps the child from inheriting it.
+            ["OPENCODE_CONFIG_CONTENT"] = null,
         };
         if (endpoint != null)
         {
@@ -83,16 +87,18 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
     {
         var exe = ExecutableResolver.Resolve(options.ExecutablePath);
         if (exe == null) return new ProviderStatus(false, null, null, null, null, $"Executable not found: {options.ExecutablePath}");
+        string? version = null;
         try
         {
             var (vc, vo, ve) = await ProcessHost.RunAsync(exe, ["--version"], Home, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
             if (vc != 0) return new ProviderStatus(true, exe.DisplayPath, null, null, null, "opencode --version failed: " + ve.Trim());
+            version = vo.Trim();
             var models = await FetchModelsAsync(ct).ConfigureAwait(false);
             return endpoint != null && models.Count == 0
-                ? new ProviderStatus(true, exe.DisplayPath, vo.Trim(), false, "no models", endpoint.NoModels)
-                : new ProviderStatus(true, exe.DisplayPath, vo.Trim(), true, $"{models.Count} models", null);
+                ? new ProviderStatus(true, exe.DisplayPath, version, false, "no models", endpoint.NoModels)
+                : new ProviderStatus(true, exe.DisplayPath, version, true, $"{models.Count} models", null);
         }
-        catch (ProviderException ex) { return new ProviderStatus(true, exe.DisplayPath, null, null, null, ex.Message); }
+        catch (ProviderException ex) { return new ProviderStatus(true, exe.DisplayPath, version, null, null, ex.Message); }
     }
 
     public async Task<IReadOnlyList<ModelInfo>> ListModelsAsync(CancellationToken ct) => _models ?? await FetchModelsAsync(ct).ConfigureAwait(false);
@@ -143,7 +149,7 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         var model = endpoint == null || o.Model.Length == 0 ? o.Model : $"{endpoint.Id}/{o.Model}";
         // Processes of one session can overlap (a restart while the old one closes). Each needs its own file: without it OpenCode would not ask for permission.
         var (rpc, configPath) = StartServer(o.WorkingDirectory, $"{o.LocalSessionId}-{Guid.NewGuid():N}", o.Permissions);
-        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, options.ModelWait, options.CancelGrace, redactor, ct).ConfigureAwait(false); }
+        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, options, redactor, ct).ConfigureAwait(false); }
         catch
         {
             try { await rpc.DisposeAsync().ConfigureAwait(false); }

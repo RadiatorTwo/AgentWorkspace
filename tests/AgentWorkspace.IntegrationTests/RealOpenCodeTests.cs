@@ -156,6 +156,24 @@ public class RealOpenCodeTests
         Assert.DoesNotContain("execute", Tools(f.Fake.AgentRequests[0]));
     }
 
+    [Fact]
+    public async Task Inherited_configuration_content_does_not_silence_ask()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        const string Name = "OPENCODE_CONFIG_CONTENT";
+        var before = Environment.GetEnvironmentVariable(Name);
+        // As if the app had been started with it. The test sends its prompt while it is set; other tests that start OpenCode do not run at the same time.
+        Environment.SetEnvironmentVariable(Name, "{" + BuildAgentRule + "}");
+        try
+        {
+            var (ev, ran) = await ShellAsync(f, PermissionPolicy.Writer);
+            Assert.False(ran, f.Describe(ev));
+            Assert.Single(f.PermissionRequests);
+            Assert.DoesNotContain("execute", Tools(f.Fake.AgentRequests[0]));
+        }
+        finally { Environment.SetEnvironmentVariable(Name, before); }
+    }
+
     /// <summary>What a managed session does without, because the switch that keeps the project's rules out covers all of its configuration.</summary>
     [Fact]
     public async Task Project_configuration_is_not_loaded()
@@ -318,6 +336,31 @@ public class RealOpenCodeTests
         var ev = await RunAsync(s, "go", seconds: 240);
         Assert.Equal(ProviderErrorKind.Unreachable, Assert.Single(ev.OfType<ProviderError>()).Kind);
         Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Endpoint_that_is_down_at_the_start_is_reported_as_unreachable(bool usedBefore)
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        if (usedBefore) await (await f.StartAsync()).DisposeAsync();
+        await f.Fake.DisposeAsync();
+        var watch = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => f.StartAsync());
+        Assert.Equal(ProviderErrorKind.Unreachable, ex.Kind);
+        Assert.Contains(f.Fake.BaseUrl, ex.Message);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"{watch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Refused_key_is_reported_when_the_session_starts()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        const string Wrong = "wrong-key-0123456789";
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => f.StartAsync(provider: f.ProviderWithKey(Wrong)));
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, ex.Kind);
+        Assert.DoesNotContain(Wrong, ex.Message);
     }
 
     [Fact]
