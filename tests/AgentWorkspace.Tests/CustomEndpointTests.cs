@@ -1,7 +1,14 @@
+using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Abstractions;
+using AgentWorkspace.Core.Domain;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Core.Tasks;
 using AgentWorkspace.Desktop.Services;
+using AgentWorkspace.Infrastructure;
+using AgentWorkspace.Orchestration;
 using AgentWorkspace.Providers.Claude;
 using AgentWorkspace.Providers.Codex;
+using AgentWorkspace.Providers.OpenCode;
 using AgentWorkspace.Tests.Support;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -10,6 +17,18 @@ namespace AgentWorkspace.Tests;
 public class CustomEndpointTests
 {
     private static CustomEndpointSettings Endpoint(string id, string name = "Box", string url = "http://h/v1") => new() { Id = id, Name = name, BaseUrl = url };
+
+    private static SettingsService NewSettings(TestHost h, ISecretProtector? protector = null) => new(h.Services.GetRequiredService<ISettingsStore>(), new ClaudeProviderOptions(), new CodexProviderOptions(),
+        new OpenCodeProviderOptions { ConfigDirectory = Path.Combine(h.Root, "opencode") }, h.Options, h.Live, new NotificationService(new ManualUiPump(), h.Services.GetRequiredService<IClock>()),
+        h.Services.GetRequiredService<ProviderRegistry>(), protector ?? new FakeProtector(), h.Services.GetRequiredService<ISecretRedactor>(), h.Scheduler);
+
+    /// <summary>Stores "enc:" plus the key; anything else cannot be decrypted.</summary>
+    private sealed class FakeProtector : ISecretProtector
+    {
+        public bool IsSupported => true;
+        public string Protect(string plain) => "enc:" + plain;
+        public string? Unprotect(string stored) => stored.StartsWith("enc:", StringComparison.Ordinal) ? stored[4..] : null;
+    }
 
     [Theory]
     [InlineData("Magnitude", "custom_magnitude")]
@@ -30,6 +49,9 @@ public class CustomEndpointTests
     [InlineData("192.168.1.107:10100/v1", false)]
     [InlineData("ftp://x/v1", false)]
     [InlineData("", false)]
+    [InlineData("http://user:pw@h/v1", false)]
+    [InlineData("http://h/v1?x=1", false)]
+    [InlineData("http://h/v1#f", false)]
     public void Base_url_validation(string url, bool ok) => Assert.Equal(ok, SettingsService.BaseUrlProblem(url) == null);
 
     [Fact]
@@ -81,15 +103,160 @@ public class CustomEndpointTests
         await using var h = await TestHost.StartAsync();
         var store = h.Services.GetRequiredService<ISettingsStore>();
         var protector = new DpapiSecretProtector();
-        SettingsService NewService() => new(store, new ClaudeProviderOptions(), new CodexProviderOptions(), h.Options, h.Live, new NotificationService(new AvaloniaUiPump(), h.Services.GetRequiredService<IClock>()));
 
-        await NewService().SaveAsync(new AppSettings { CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = protector.Protect("sekret-123"), Models = ["m"] }] });
+        await NewSettings(h, protector).SaveAsync(new AppSettings { CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = protector.Protect("sekret-123"), Models = ["m"] }] });
 
         var json = await store.GetAsync("app.settings");
         Assert.Contains("custom_box", json); Assert.DoesNotContain("sekret-123", json);
-        var reloaded = NewService();
+        var reloaded = NewSettings(h, protector);
         await reloaded.LoadAsync();
         var endpoint = Assert.Single(reloaded.Current.CustomEndpoints);
         Assert.Equal("sekret-123", protector.Unprotect(endpoint.ProtectedApiKey)); Assert.Equal(["m"], endpoint.Models);
+    }
+
+    [Fact]
+    public void Sanitize_drops_null_entries_and_ids_without_the_custom_prefix()
+        => Assert.Equal("custom_x", Assert.Single(SettingsService.Sanitize(new AppSettings { CustomEndpoints = [null!, Endpoint("claude"), Endpoint("custom_x")] }).CustomEndpoints).Id);
+
+    [Theory]
+    [InlineData("""{"CodexPath":"my-codex","CustomEndpoints":[{"Id":"custom_a","Name":"A"},{"Id":"custom_b","Name":"B","BaseUrl":"http://h/v1"}]}""", "custom_b")]
+    [InlineData("""{"CodexPath":"my-codex","CustomEndpoints":[null]}""", "")]
+    [InlineData("""{"CodexPath":"my-codex","CustomEndpoints":[{"Id":"claude","Name":"C","BaseUrl":"http://h/v1"}]}""", "")]
+    public async Task Damaged_endpoints_do_not_reset_the_other_settings(string json, string kept)
+    {
+        await using var h = await TestHost.StartAsync();
+        await h.Services.GetRequiredService<ISettingsStore>().SetAsync("app.settings", json);
+        var settings = NewSettings(h);
+
+        await settings.LoadAsync();
+
+        Assert.Equal("my-codex", settings.Current.CodexPath);
+        Assert.Equal(kept, string.Join(",", settings.Current.CustomEndpoints.Select(e => e.Id)));
+        Assert.Equal(kept, string.Join(",", h.Services.GetRequiredService<ProviderRegistry>().All.Select(p => p.Id).Where(id => !id.StartsWith("mock", StringComparison.Ordinal))));
+    }
+
+    [Fact]
+    public async Task Saving_endpoints_registers_and_removes_providers()
+    {
+        await using var sp = AppHost.Build(TestHost.NewDir("endpoints"), new ManualUiPump());
+        var runtime = sp.GetRequiredService<AppRuntime>();
+        var settings = sp.GetRequiredService<SettingsService>();
+        await runtime.StartAsync(seedDefaults: false, settings.LoadAsync);
+        try
+        {
+            var registry = sp.GetRequiredService<ProviderRegistry>();
+            string[] builtIn = ["claude", "codex", "opencode"];
+            Assert.Equal(builtIn, registry.All.Select(p => p.Id));
+            var changes = 0;
+            registry.Changed += () => changes++;
+            var configured = new AppSettings { CustomEndpoints = [Endpoint("custom_magnitude", "Magnitude"), Endpoint("custom_other", "Other") with { Enabled = false }] };
+
+            await settings.SaveAsync(configured);
+            Assert.Equal([.. builtIn, "custom_magnitude"], registry.All.Select(p => p.Id));
+            var provider = registry.Find("custom_magnitude")!;
+            Assert.Equal("Magnitude", provider.DisplayName);
+            Assert.Equal(1, changes);
+
+            // Unrelated settings leave the providers alone.
+            await settings.SaveAsync(configured with { Theme = "Light" });
+            Assert.Same(provider, registry.Find("custom_magnitude"));
+            Assert.Equal(1, changes);
+
+            await settings.SaveAsync(configured with { OpenCodePath = "other-opencode" });
+            Assert.Equal("other-opencode", sp.GetRequiredService<OpenCodeProviderOptions>().ExecutablePath);
+            Assert.NotSame(provider, registry.Find("custom_magnitude"));
+            Assert.Equal(2, changes);
+
+            await settings.SaveAsync(new AppSettings());
+            Assert.Equal(builtIn, registry.All.Select(p => p.Id));
+            Assert.Equal(3, changes);
+        }
+        finally { await runtime.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task Removing_a_referenced_endpoint_leaves_the_agent_unusable_not_broken()
+    {
+        await using var h = await TestHost.StartAsync();
+        var settings = NewSettings(h);
+        var agent = h.Agent("dev", provider: "custom_magnitude");
+        EntryChoice Choose() => FallbackSelector.Choose(agent, null, false, h.Services.GetRequiredService<IProviderRegistry>(), h.Services.GetRequiredService<ProviderLimitTracker>());
+
+        await settings.SaveAsync(new AppSettings { CustomEndpoints = [Endpoint("custom_magnitude", "Magnitude")] });
+        Assert.DoesNotContain("Unknown provider", Choose().PrimaryProblem ?? "");
+
+        await settings.SaveAsync(new AppSettings());
+        Assert.Contains("Unknown provider 'custom_magnitude'", Choose().PrimaryProblem);
+    }
+
+    [Fact]
+    public async Task Unreadable_key_is_reported_not_thrown()
+    {
+        await using var h = await TestHost.StartAsync();
+        await NewSettings(h, new DpapiSecretProtector()).SaveAsync(new AppSettings { CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = "not base64!" }] });
+
+        var provider = h.Services.GetRequiredService<ProviderRegistry>().Find("custom_box")!;
+        Assert.Equal("Box", provider.DisplayName);
+        var status = await provider.GetStatusAsync(TestContext.Current.CancellationToken);
+        Assert.Equal("Stored key unreadable. Enter it again in Settings.", status.Error);
+        Assert.False(status.Authenticated);
+    }
+
+    [Theory]
+    [InlineData("12345", "API key too short to be protected in logs (minimum 8 characters). Enter a longer key in Settings.")]
+    [InlineData("1234567", "API key too short to be protected in logs (minimum 8 characters). Enter a longer key in Settings.")]
+    [InlineData("12345678", null)]
+    [InlineData(null, null)]
+    public async Task No_process_starts_for_a_key_that_is_too_short(string? key, string? problem)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Uses a batch file as the OpenCode executable.");
+        var ct = TestContext.Current.CancellationToken;
+        await using var h = await TestHost.StartAsync();
+        var marker = Path.Combine(h.Root, "started.txt");
+        var exe = Path.Combine(h.Root, "opencode.cmd");
+        await File.WriteAllTextAsync(exe, "@echo started>>\"%~dp0started.txt\"\r\n@exit /b 1\r\n", ct);
+        await NewSettings(h).SaveAsync(new AppSettings { OpenCodePath = exe, CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = key == null ? "" : "enc:" + key }] });
+        var provider = h.Services.GetRequiredService<ProviderRegistry>().Find("custom_box")!;
+
+        var status = await provider.GetStatusAsync(ct);
+        if (problem == null) { Assert.True(File.Exists(marker)); return; }
+
+        Assert.Equal(problem, status.Error);
+        foreach (var start in new Func<Task>[] { () => provider.ListModelsAsync(ct), () => provider.StartSessionAsync(new SessionOptions { LocalSessionId = "s", WorkingDirectory = h.Root }, ct) })
+        {
+            var ex = await Assert.ThrowsAsync<ProviderException>(start);
+            Assert.Equal(ProviderErrorKind.AuthenticationRequired, ex.Kind); Assert.Equal(problem, ex.Message);
+        }
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public async Task Saving_an_endpoint_wakes_a_waiting_task()
+    {
+        await using var h = await TestHost.StartAsync();
+        await h.Services.GetRequiredService<IAgentStore>().UpsertAgentAsync(h.Agent("dev") with { Fallbacks = [new("custom_box")] });
+        h.Services.GetRequiredService<ProviderLimitTracker>().Report("mockw", new UsageLimitStatus("t", true, DateTimeOffset.UtcNow.AddHours(1), ""));
+        var (_, _, token) = await h.OpenCoordinatorAsync();
+        var id = (await h.CallAsync(token, "delegate_task", new JsonObject { ["agent_id"] = "dev", ["title"] = "A", ["instructions"] = "do A", ["intent"] = "read" }))["task_id"]!.GetValue<string>();
+        await TestHost.EventuallyAsync(() => Task.FromResult(h.Scheduler.WaitReason(id)), x => x != null, what: "wait reason");
+
+        // The key is unreadable, so the task reaches the new provider and fails there without a process.
+        await NewSettings(h).SaveAsync(new AppSettings { CustomEndpoints = [Endpoint("custom_box") with { ProtectedApiKey = "damaged" }] });
+
+        await h.WaitForStateAsync(id, TaskState.Failed);
+        Assert.Contains("Stored key unreadable", (await h.Tasks.GetLatestResultAsync(id))!.Summary);
+    }
+
+    [Fact]
+    public async Task Startup_deletes_leftover_config_files()
+    {
+        var data = TestHost.NewDir("leftover");
+        var leftover = Path.Combine(Directory.CreateDirectory(Path.Combine(data, "opencode")).FullName, "s-1.json");
+        await File.WriteAllTextAsync(leftover, "{}", TestContext.Current.CancellationToken);
+
+        await using var sp = AppHost.Build(data, new ManualUiPump());
+
+        Assert.False(File.Exists(leftover));
+        Assert.Equal(Path.Combine(data, "opencode"), sp.GetRequiredService<OpenCodeProviderOptions>().ConfigDirectory);
     }
 }

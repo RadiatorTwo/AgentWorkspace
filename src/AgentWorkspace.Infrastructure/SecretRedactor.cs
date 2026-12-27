@@ -5,13 +5,15 @@ namespace AgentWorkspace.Infrastructure;
 
 public sealed partial class SecretRedactor : ISecretRedactor
 {
+    /// <summary>Shorter secrets are not redacted: replacing them would garble ordinary text.</summary>
+    public const int MinimumLength = 8;
     private readonly List<string> _literals = [];
     private readonly Lock _gate = new();
 
     /// <summary>Registers a concrete secret (e.g. an MCP bearer token) so it never reaches logs or exports.</summary>
     public void Register(string secret)
     {
-        if (secret.Length < 8) return;
+        if (secret.Length < MinimumLength) return;
         lock (_gate) _literals.Add(secret);
     }
 

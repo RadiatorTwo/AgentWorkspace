@@ -2,20 +2,24 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentWorkspace.Core.Abstractions;
 using AgentWorkspace.Core.Domain;
+using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Core.Tasks;
+using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
 using AgentWorkspace.Providers.Claude;
 using AgentWorkspace.Providers.Codex;
+using AgentWorkspace.Providers.OpenCode;
 
 namespace AgentWorkspace.Desktop.Services;
 
 /// <summary>A user-defined OpenAI-compatible endpoint. The ID is fixed at creation; renaming changes only the name.</summary>
+/// <remarks>No property is <c>required</c>: one incomplete stored entry would make the whole settings unreadable. <see cref="SettingsService.Sanitize"/> drops it instead.</remarks>
 public sealed record CustomEndpointSettings
 {
-    public required string Id { get; init; }
-    public required string Name { get; init; }
+    public string Id { get; init; } = "";
+    public string Name { get; init; } = "";
     /// <summary>OpenAI base URL including <c>/v1</c>.</summary>
-    public required string BaseUrl { get; init; }
+    public string BaseUrl { get; init; } = "";
     /// <summary>Output of <see cref="ISecretProtector.Protect"/>, never the plain key. Empty when the endpoint needs no key.</summary>
     public string ProtectedApiKey { get; init; } = "";
     /// <summary>Model IDs typed by the user. Empty means discovery only.</summary>
@@ -53,9 +57,13 @@ public sealed record AppSettings
 }
 
 /// <summary>Typed application settings stored in SQLite. The only credentials stored are the API keys of custom endpoints, encrypted with DPAPI; all other providers use their own CLI login.</summary>
-public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions claude, CodexProviderOptions codex, OrchestrationOptions orchestration, LiveSessionManager live, NotificationService notifications)
+public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions claude, CodexProviderOptions codex, OpenCodeProviderOptions openCode, OrchestrationOptions orchestration, LiveSessionManager live,
+    NotificationService notifications, ProviderRegistry registry, ISecretProtector protector, ISecretRedactor redactor, AgentWorkspace.Orchestration.TaskScheduler scheduler)
 {
     private const string Key = "app.settings";
+    private const string EndpointIdPrefix = "custom_";
+    /// <summary>OpenCode path and endpoints the registered providers were built from. Null until the first <see cref="Apply"/>.</summary>
+    private string? _appliedProviders;
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = false, PropertyNameCaseInsensitive = true };
     public AppSettings Current { get; private set; } = new();
     public event Action<AppSettings>? Changed;
@@ -65,7 +73,7 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
         try
         {
             var json = await store.GetAsync(Key).ConfigureAwait(false);
-            if (json != null) Current = JsonSerializer.Deserialize<AppSettings>(json, Json) ?? new AppSettings();
+            if (json != null) Current = Sanitize(JsonSerializer.Deserialize<AppSettings>(json, Json) ?? new AppSettings());
         }
         catch (JsonException) { Current = new AppSettings(); }
         Apply(Current);
@@ -103,8 +111,8 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
     };
 
     /// <summary>Drops unusable entries first, so that they cannot shadow a valid entry with the same ID.</summary>
-    private static List<CustomEndpointSettings> SanitizeEndpoints(IReadOnlyList<CustomEndpointSettings> endpoints) => endpoints
-        .Where(e => !string.IsNullOrWhiteSpace(e.Id) && !string.IsNullOrWhiteSpace(e.Name) && BaseUrlProblem(e.BaseUrl) == null)
+    private static List<CustomEndpointSettings> SanitizeEndpoints(IReadOnlyList<CustomEndpointSettings?> endpoints) => endpoints.OfType<CustomEndpointSettings>()
+        .Where(e => (e.Id ?? "").Trim().StartsWith(EndpointIdPrefix, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(e.Name) && BaseUrlProblem(e.BaseUrl) == null)
         .Select(e => e with
         {
             Id = e.Id.Trim(), Name = e.Name.Trim(), BaseUrl = e.BaseUrl.Trim().TrimEnd('/'), ProtectedApiKey = e.ProtectedApiKey ?? "",
@@ -117,7 +125,7 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
     {
         var used = taken.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var slug = Regex.Replace(name.ToLowerInvariant(), "[^a-z0-9]+", "_").Trim('_');
-        var id = "custom_" + (slug.Length == 0 ? "endpoint" : slug);
+        var id = EndpointIdPrefix + (slug.Length == 0 ? "endpoint" : slug);
         var candidate = id;
         for (var n = 2; used.Contains(candidate); n++) candidate = $"{id}_{n}";
         return candidate;
@@ -125,8 +133,13 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
 
     /// <summary>Null when the URL can be used, otherwise the message for the editor.</summary>
     public static string? BaseUrlProblem(string url)
-        => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            ? null : "Enter a full URL that starts with http:// or https://, for example http://localhost:8080/v1.";
+    {
+        if (!Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            return "Enter a full URL that starts with http:// or https://, for example http://localhost:8080/v1.";
+        // The URL is stored and shown in plain text, and paths such as /models are appended to it.
+        return uri.UserInfo.Length > 0 || uri.OriginalString.AsSpan().IndexOfAny('?', '#') >= 0
+            ? "Enter the URL without user name, password, query (?) or fragment (#). The API key has its own field." : null;
+    }
 
     private void Apply(AppSettings s)
     {
@@ -137,5 +150,28 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
         orchestration.AllowParallelWriters = s.AllowParallelWriters; orchestration.DefaultBudget = s.Budget;
         notifications.ToastsEnabled = s.ToastsEnabled; notifications.ToastSeconds = s.ToastSeconds; notifications.ToastMinSeverity = s.ToastMinSeverity;
         if (providersChanged) live.InvalidateModelCache();
+        ApplyOpenCode(s);
+    }
+
+    private void ApplyOpenCode(AppSettings s)
+    {
+        // Compared as JSON: the records hold lists, which compare by reference.
+        var providers = s.OpenCodePath + "\n" + JsonSerializer.Serialize(s.CustomEndpoints, Json);
+        if (providers == _appliedProviders) return;
+        openCode.ExecutablePath = s.OpenCodePath;
+        registry.SetDynamic(s.CustomEndpoints.Where(e => e.Enabled).Select(CreateProvider).ToList());
+        _appliedProviders = providers;
+        live.InvalidateModelCache();
+        scheduler.Signal(); // a queued task may be able to run on a new or changed endpoint
+    }
+
+    private IAgentProvider CreateProvider(CustomEndpointSettings e)
+    {
+        var key = e.ProtectedApiKey.Length == 0 ? "" : protector.Unprotect(e.ProtectedApiKey);
+        var provider = new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, key ?? "", e.Models));
+        if (key == null) return new UnusableEndpointProvider(provider, openCode, "Stored key unreadable. Enter it again in Settings.");
+        if (e.ProtectedApiKey.Length > 0 && key.Length < SecretRedactor.MinimumLength)
+            return new UnusableEndpointProvider(provider, openCode, $"API key too short to be protected in logs (minimum {SecretRedactor.MinimumLength} characters). Enter a longer key in Settings.");
+        return provider;
     }
 }
