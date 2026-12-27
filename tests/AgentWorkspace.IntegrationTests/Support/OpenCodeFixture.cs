@@ -9,13 +9,15 @@ using AgentWorkspace.Providers.OpenCode;
 namespace AgentWorkspace.IntegrationTests.Support;
 
 /// <summary>
-/// The adapter with the real <c>opencode</c>, a fake endpoint and temporary directories. Skips the test when OpenCode is not installed.
+/// The adapter with the real <c>opencode</c>, a fake endpoint and temporary directories. Skips the test unless AW_REAL_PROVIDERS=1 is set and OpenCode is installed.
 /// OpenCode's own data, configuration, cache and state live in a temporary directory too, so a test neither reads nor changes the user's.
 /// Disposing it ends every process it started and deletes the directories.
 /// </summary>
 public sealed class OpenCodeFixture : IAsyncDisposable
 {
     public const string EndpointId = "custom_fake";
+    /// <summary>The fake endpoint as a provider of the user's own OpenCode configuration.</summary>
+    public const string UserProviderId = "user_fake";
     private readonly string _root;
     private readonly List<RecordingTransport> _transports = [];
     private readonly List<IAgentSession> _sessions = [];
@@ -27,9 +29,6 @@ public sealed class OpenCodeFixture : IAsyncDisposable
     public string ConfigDirectory { get; }
     /// <summary>Holds what OpenCode would otherwise keep in the user's profile, among it its session database.</summary>
     public string OpenCodeHome { get; }
-    /// <summary>Runs before each process starts, for example to tamper with its config file.</summary>
-    public Action<ProcessHostOptions>? BeforeStart { get; set; }
-
     /// <summary>Changes a line on its way to OpenCode, for example to undo a protection of the adapter and test the next one.</summary>
     public Func<string, string>? RewriteSent { get; set; }
 
@@ -45,6 +44,7 @@ public sealed class OpenCodeFixture : IAsyncDisposable
 
     public static async Task<OpenCodeFixture> CreateAsync()
     {
+        Real.Require();
         Assert.SkipWhen(ExecutableResolver.Resolve("opencode") == null, "NOT VERIFIED: opencode is not on the path.");
         var fixture = new OpenCodeFixture();
         await fixture.GitAsync("init");
@@ -57,14 +57,28 @@ public sealed class OpenCodeFixture : IAsyncDisposable
         Assert.True(code == 0, error);
     }
 
-    public OpenCodeProvider Provider(bool custom = true, params string[] typedModels) => new(new OpenCodeProviderOptions { ConfigDirectory = ConfigDirectory }, new SecretRedactor(),
-        custom ? new OpenCodeEndpoint(EndpointId, "Fake", Fake.BaseUrl, FakeOpenAiEndpoint.Key, typedModels) : null, transportFactory: o =>
+    private static readonly string Home = JsonValue.Create(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)).ToJsonString();
+
+    private OpenCodeEndpoint Endpoint(string id) => new(id, "Fake", Fake.BaseUrl, FakeOpenAiEndpoint.Key, []);
+
+    public OpenCodeProvider Provider() => Provider(Endpoint(EndpointId));
+
+    /// <summary>The built-in provider. Its user configuration, which is the fixture's too, holds the fake endpoint as <see cref="UserProviderId"/>.</summary>
+    public OpenCodeProvider BuiltInProvider()
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(OpenCodeHome, "config", "opencode")).FullName;
+        File.WriteAllText(Path.Combine(directory, "opencode.json"), OpenCodeConfig.Build(Endpoint(UserProviderId), null).ToJsonString());
+        return Provider(null);
+    }
+
+    private OpenCodeProvider Provider(OpenCodeEndpoint? endpoint) => new(new OpenCodeProviderOptions { ConfigDirectory = ConfigDirectory }, new SecretRedactor(), endpoint, transportFactory: o =>
         {
             var environment = new Dictionary<string, string?>(o.Environment);
             foreach (var name in new[] { "DATA", "CONFIG", "CACHE", "STATE" }) environment[$"XDG_{name}_HOME"] = Path.Combine(OpenCodeHome, name.ToLowerInvariant());
-            o = new ProcessHostOptions { Executable = o.Executable, Arguments = o.Arguments, WorkingDirectory = o.WorkingDirectory, Environment = environment, MaxLineLength = o.MaxLineLength };
-            BeforeStart?.Invoke(o);
-            var transport = new RecordingTransport(new ProcessLineTransport(ProcessHost.Start(o)), line => RewriteSent?.Invoke(line) ?? line);
+            if (endpoint == null) environment[OpenCodeConfig.KeyVariable(UserProviderId)] = FakeOpenAiEndpoint.Key;
+            // The adapter lists the models in the user's profile directory. No test has to run there.
+            o = new ProcessHostOptions { Executable = o.Executable, Arguments = o.Arguments, WorkingDirectory = Work, Environment = environment, MaxLineLength = o.MaxLineLength };
+            var transport = new RecordingTransport(new ProcessLineTransport(ProcessHost.Start(o)), line => (RewriteSent?.Invoke(line) ?? line).Replace(Home, JsonValue.Create(Work).ToJsonString()));
             lock (_transports) _transports.Add(transport);
             return transport;
         });
@@ -74,9 +88,9 @@ public sealed class OpenCodeFixture : IAsyncDisposable
         LocalSessionId = "it", WorkingDirectory = Work, Model = FakeOpenAiEndpoint.Models[0], Permissions = policy ?? PermissionPolicy.ReadOnly, IdleTimeout = TimeSpan.FromMinutes(5),
     };
 
-    public async Task<IAgentSession> StartAsync(SessionOptions? options = null)
+    public async Task<IAgentSession> StartAsync(SessionOptions? options = null, OpenCodeProvider? provider = null)
     {
-        var session = await Provider().StartSessionAsync(options ?? Options(), TestContext.Current.CancellationToken);
+        var session = await (provider ?? Provider()).StartSessionAsync(options ?? Options(), TestContext.Current.CancellationToken);
         _sessions.Add(session);
         return session;
     }

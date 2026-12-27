@@ -12,7 +12,7 @@ namespace AgentWorkspace.IntegrationTests;
 /// </summary>
 public static class Real
 {
-    public static void Require() => Assert.SkipUnless(Environment.GetEnvironmentVariable("AW_REAL_PROVIDERS") == "1", "NOT VERIFIED: set AW_REAL_PROVIDERS=1 to run tests against the real Claude Code / Codex CLIs.");
+    public static void Require() => Assert.SkipUnless(Environment.GetEnvironmentVariable("AW_REAL_PROVIDERS") == "1", "NOT VERIFIED: set AW_REAL_PROVIDERS=1 to run tests against the real CLIs.");
 
     public static string TempDir(string name)
     {

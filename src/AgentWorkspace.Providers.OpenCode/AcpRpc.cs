@@ -28,6 +28,8 @@ public sealed class AcpRpc : IAsyncDisposable
     public Action<string, JsonElement>? OnNotification { get; set; }
     /// <summary>Server request: (id raw JSON, method, params).</summary>
     public Action<string, string, JsonElement>? OnServerRequest { get; set; }
+    /// <summary>Result of one of our requests. Runs in the order of the messages, before the request's caller goes on. Must not throw.</summary>
+    public Action<JsonElement>? OnResult { get; set; }
     public Action<string, string>? OnDiagnostic { get; set; }
     public Action<string>? OnClosed { get; set; }
     public ILineTransport Transport => _transport;
@@ -71,7 +73,12 @@ public sealed class AcpRpc : IAsyncDisposable
                             if (idEl.ValueKind == JsonValueKind.Number && _pending.TryRemove(idEl.GetInt64(), out var tcs))
                             {
                                 if (root.TryGetProperty("error", out var err)) tcs.TrySetException(new AcpRpcException(ParseError(err)));
-                                else tcs.TrySetResult(root.TryGetProperty("result", out var res) ? res.Clone() : default);
+                                else
+                                {
+                                    var result = root.TryGetProperty("result", out var res) ? res.Clone() : default;
+                                    OnResult?.Invoke(result);
+                                    tcs.TrySetResult(result);
+                                }
                             }
                         }
                         else if (hasId && hasMethod) OnServerRequest?.Invoke(idEl.GetRawText(), methodEl.GetString()!, ps);

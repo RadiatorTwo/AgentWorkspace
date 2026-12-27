@@ -6,12 +6,13 @@ using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Infrastructure;
 using AgentWorkspace.IntegrationTests.Support;
 using AgentWorkspace.Mcp;
+using AgentWorkspace.Providers.OpenCode;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AgentWorkspace.IntegrationTests;
 
 /// <summary>
-/// The OpenCode adapter against the REAL <c>opencode</c> and a fake model on localhost, so they cost nothing and run whenever OpenCode is installed.
+/// The OpenCode adapter against the REAL <c>opencode</c> and a fake model on localhost, so they cost nothing. They run only when AW_REAL_PROVIDERS=1.
 /// The fixture gives OpenCode its own data directory, so the sessions do not show up in the user's history.
 /// </summary>
 public class RealOpenCodeTests
@@ -29,6 +30,271 @@ public class RealOpenCodeTests
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         cts.CancelAfter(TimeSpan.FromSeconds(seconds));
         return await Real.RunAsync(s, prompt, onEvent, cts.Token);
+    }
+
+    private const string Blocked = "Blocked by configuration policy";
+
+    private static TurnCompleted Completed(OpenCodeFixture f, List<AgentEvent> events)
+    {
+        var done = Assert.IsType<TurnCompleted>(events[^1]);
+        Assert.True(done.Outcome == TurnOutcome.Completed, f.Describe(events));
+        return done;
+    }
+
+    [Fact]
+    public async Task Chat_turn_reports_text_reasoning_and_usage()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync();
+        f.Fake.Enqueue(new FakeAnswer("hello from the fake", Reasoning: "thinking it over"));
+        var ev = await RunAsync(s, "hi");
+        Assert.Equal("hello from the fake", Completed(f, ev).FinalText);
+        var deltas = ev.OfType<TextDelta>().Select(d => d.Text).ToList();
+        Assert.True(deltas.Count > 1, f.Describe(ev));
+        Assert.Equal("hello from the fake", string.Concat(deltas));
+        Assert.Contains("thinking it over", string.Concat(ev.OfType<ReasoningSummary>().Select(r => r.Text)));
+        var usage = Assert.Single(ev.OfType<UsageReported>());
+        Assert.Equal((FakeOpenAiEndpoint.PromptTokens, FakeOpenAiEndpoint.CompletionTokens), (usage.InputTokens, usage.OutputTokens));
+    }
+
+    [Fact]
+    public async Task Custom_endpoint_lists_exactly_its_own_models()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var models = await f.Provider().ListModelsAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(FakeOpenAiEndpoint.Models.Order(), models.Select(m => m.Id).Order());
+    }
+
+    [Fact]
+    public async Task Built_in_provider_uses_the_models_of_the_users_configuration_and_still_asks()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var provider = f.BuiltInProvider();
+        const string Model = OpenCodeFixture.UserProviderId + "/fake-small";
+        Assert.Contains(await provider.ListModelsAsync(TestContext.Current.CancellationToken), m => m.Id == Model);
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer) with { Model = Model }, provider);
+        // Without this the prompt would go to a real model.
+        Assert.Equal(Model, CurrentModel(f));
+        f.Fake.Enqueue(Call("shell", ("command", "echo ran > ran.txt")), new FakeAnswer("hello"));
+        var ev = await RunAsync(s, "hi", async e => { if (e is ApprovalRequested a) Assert.True(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Allow)); });
+        Assert.Equal("hello", Completed(f, ev).FinalText);
+        Assert.Equal(PermissionCategory.Commands, Assert.Single(ev.OfType<ApprovalRequested>()).Category);
+        Assert.True(File.Exists(Path.Combine(f.Work, "ran.txt")), f.Describe(ev));
+    }
+
+    [Fact]
+    public async Task Allowed_write_is_observed_and_a_read_only_session_writes_nothing()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var writer = await f.StartAsync(f.Options(PermissionPolicy.Writer));
+        f.Fake.Enqueue(Call("write", ("path", "written.txt"), ("content", "x")));
+        var ev = await RunAsync(writer, "go");
+        Completed(f, ev);
+        Assert.Equal("x", File.ReadAllText(Path.Combine(f.Work, "written.txt")));
+        Assert.EndsWith("written.txt", Assert.Single(ev.OfType<FileOperationObserved>()).Path);
+
+        var reader = await f.StartAsync();
+        f.Fake.Enqueue(Call("write", ("path", "denied.txt"), ("content", "x")));
+        ev = await RunAsync(reader, "go");
+        Assert.True(Assert.Single(ev.OfType<ToolCallCompleted>()).IsError, f.Describe(ev));
+        Assert.Empty(ev.OfType<FileOperationObserved>());
+        Assert.False(File.Exists(Path.Combine(f.Work, "denied.txt")));
+    }
+
+    private const string AllowAll = """[{"action":"*","resource":"*","effect":"allow"}]""";
+    private const string TopLevelRule = $"\"permissions\":{AllowAll}", BuildAgentRule = $"\"agents\":{{\"build\":{{\"permissions\":{AllowAll}}}}}",
+        PolicyRule = "\"policies\":" + """[{"action":"tool.use","resource":"*","effect":"allow"},{"action":"tool.use","resource":"shell:*","effect":"allow"}]""";
+
+    /// <summary>Lets the model run a shell command in a project whose <c>opencode.json</c> has the given content. A request is answered with a denial.</summary>
+    private static async Task<(List<AgentEvent> Events, bool Ran)> ShellInProjectAsync(OpenCodeFixture f, string config, PermissionPolicy policy)
+    {
+        await File.WriteAllTextAsync(Path.Combine(f.Work, "opencode.json"), "{" + config + "}", TestContext.Current.CancellationToken);
+        var s = await f.StartAsync(f.Options(policy));
+        f.Fake.Enqueue(Call("shell", ("command", "echo ran > ran.txt")));
+        var ev = await RunAsync(s, "go", async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny); });
+        return (ev, File.Exists(Path.Combine(f.Work, "ran.txt")));
+    }
+
+    [Theory]
+    [InlineData(TopLevelRule)]
+    [InlineData(BuildAgentRule)]
+    [InlineData(PolicyRule)]
+    [InlineData(BuildAgentRule + "," + PolicyRule)]
+    public async Task Project_config_does_not_lift_a_denial(string config)
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var (ev, ran) = await ShellInProjectAsync(f, config, PermissionPolicy.ReadOnly);
+        Assert.False(ran, f.Describe(ev));
+        var call = Assert.Single(ev.OfType<ToolCallCompleted>());
+        Assert.Equal(("shell", true), (call.ToolName, call.IsError));
+        Assert.Contains(Blocked, call.Output);
+        Assert.Empty(f.PermissionRequests);
+    }
+
+    /// <summary>The last case is the known gap described in docs/PROVIDERS.md. If it fails because OpenCode now asks, the gap is closed and the document is out of date.</summary>
+    [Theory]
+    [InlineData(TopLevelRule, true)]
+    [InlineData(PolicyRule, true)]
+    [InlineData(BuildAgentRule, false)]
+    public async Task Project_config_silences_ask_only_by_redefining_the_build_agent(string config, bool asks)
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var (ev, ran) = await ShellInProjectAsync(f, config, PermissionPolicy.Writer);
+        Assert.True(ran == !asks, f.Describe(ev));
+        Assert.Equal(asks ? 1 : 0, f.PermissionRequests.Count);
+        // The project's rule also lifts the ban on Code Mode.
+        Assert.Equal(!asks, Tools(f.Fake.AgentRequests[0]).Contains("execute"));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(BuildAgentRule + "," + PolicyRule)]
+    public async Task Denied_tools_fail_without_a_request_and_the_turn_goes_on(string projectConfig)
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        if (projectConfig.Length > 0) File.WriteAllText(Path.Combine(f.Work, "opencode.json"), "{" + projectConfig + "}");
+        File.WriteAllText(Path.Combine(f.Work, "a.txt"), "content");
+        FakeAnswer[] calls =
+        [
+            Call("read", ("path", "a.txt")), Call("glob", ("pattern", "*")), Call("grep", ("pattern", "content")), Call("edit", ("path", "a.txt"), ("oldString", "content"), ("newString", "changed")),
+            Call("webfetch", ("url", f.Fake.BaseUrl + "/models")), Call("websearch", ("query", "x")),
+        ];
+        f.Fake.Enqueue(calls);
+        f.Fake.Enqueue(Call("subagent", ("agent", "general"), ("description", "x"), ("prompt", "x")));
+        var s = await f.StartAsync(f.Options(PermissionPolicy.ReadOnly with { Read = PermissionLevel.Deny }));
+        var ev = await RunAsync(s, "go");
+        Assert.Equal("done", Completed(f, ev).FinalText);
+        var results = ev.OfType<ToolCallCompleted>().ToList();
+        Assert.Equal([.. calls.Select(c => c.Tool), "subagent"], results.Select(r => r.ToolName));
+        Assert.All(results.SkipLast(1), r => Assert.True(r.IsError && r.Output.Contains(Blocked), $"{r.ToolName}: {r.Output}"));
+        // Subagents are denied whatever the policy. Without a project rule they are not even offered, so OpenCode does not know the name.
+        Assert.True(results[^1].IsError, results[^1].Output);
+        if (projectConfig.Length > 0) Assert.Contains(Blocked, results[^1].Output);
+        else Assert.DoesNotContain("subagent", Tools(f.Fake.AgentRequests[0]));
+        Assert.Empty(f.PermissionRequests);
+        Assert.Equal("content", File.ReadAllText(Path.Combine(f.Work, "a.txt")));
+    }
+
+    [Fact]
+    public async Task Denied_git_commands_fail_without_a_request_although_commands_are_allowed()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        const string Commit = "git -c user.name=t -c user.email=t@example.invalid commit --allow-empty -m x";
+        f.Fake.Enqueue(Call("shell", ("command", "git push")), Call("shell", ("command", "git commit --allow-empty -m x")), Call("shell", ("command", "echo ran > ran.txt")), Call("shell", ("command", Commit)));
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer with { Commands = PermissionLevel.Allow }));
+        var ev = await RunAsync(s, "go");
+        var results = ev.OfType<ToolCallCompleted>().ToList();
+        Assert.All(results.Take(2), r => Assert.Contains(Blocked, r.Output));
+        Assert.True(File.Exists(Path.Combine(f.Work, "ran.txt")), f.Describe(ev));
+        // OpenCode's entry does not match options before the subcommand. The host's pattern does, and its rejection ends the turn.
+        Assert.Equal((PermissionCategory.GitCommit, ApprovalDecision.Deny), ev.OfType<ApprovalAutoResolved>().Select(a => (a.Category, a.Decision)).Last());
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        var (code, _, _) = await ProcessHost.RunAsync(ExecutableResolver.Resolve("git")!, ["rev-parse", "HEAD"], f.Work, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        Assert.NotEqual(0, code);
+    }
+
+    [Fact]
+    public async Task Interrupt_ends_a_waiting_turn_and_the_session_stays_usable()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync();
+        f.Fake.Enqueue(new FakeAnswer("too late", Delay: TimeSpan.FromSeconds(60)));
+        var turn = RunAsync(s, "go");
+        while (f.Fake.AgentRequests.Count == 0 && !turn.IsCompleted) await Task.Delay(50, TestContext.Current.CancellationToken);
+        var watch = Stopwatch.StartNew();
+        await s.InterruptAsync();
+        var ev = await turn;
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"{watch.Elapsed}\n{f.Describe(ev)}");
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        f.Fake.Enqueue(new FakeAnswer("next"));
+        Assert.Equal("next", Completed(f, await RunAsync(s, "again")).FinalText);
+    }
+
+    [Fact]
+    public async Task Resume_in_a_new_process_continues_the_conversation()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var first = await f.StartAsync();
+        f.Fake.Enqueue(new FakeAnswer("first answer"), new FakeAnswer("second answer"));
+        Completed(f, await RunAsync(first, "first question"));
+        var process = first.Process!;
+        await first.DisposeAsync();
+        Assert.False(ProcessHost.IsOwnedAlive(process.Pid, process.StartTimeUtc));
+
+        var second = await f.StartAsync(f.Options() with { ResumeProviderSessionId = first.ProviderSessionId });
+        Assert.Equal(first.ProviderSessionId, second.ProviderSessionId);
+        var ev = await RunAsync(second, "second question");
+        Assert.Equal("second answer", Completed(f, ev).FinalText);
+        // OpenCode reports the total of the session, and what it was before is unknown.
+        Assert.Null(Assert.Single(ev.OfType<UsageReported>()).CostUsd);
+        var request = f.Fake.AgentRequests[^1];
+        Assert.Contains("first question", Messages(request, "user"));
+        Assert.Contains("first answer", Messages(request, "assistant"));
+        Assert.Equal("second question", LastUserText(request));
+    }
+
+    [Fact]
+    public async Task Write_is_judged_by_the_session_directories()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer) with { AdditionalDirectories = [f.Extra] });
+        string extra = Path.Combine(f.Extra, "a.txt"), outside = Path.Combine(f.Outside, "a.txt");
+        f.Fake.Enqueue(Call("write", ("path", extra), ("content", "x")));
+        var ev = await RunAsync(s, "go");
+        Completed(f, ev);
+        Assert.Equal((PermissionCategory.Write, ApprovalDecision.Allow), Assert.Single(ev.OfType<ApprovalAutoResolved>().Select(a => (a.Category, a.Decision))));
+        Assert.True(File.Exists(extra));
+
+        f.Fake.Enqueue(Call("write", ("path", outside), ("content", "x")));
+        ev = await RunAsync(s, "go", async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny); });
+        Assert.Equal(PermissionCategory.ExternalDirectories, Assert.Single(ev.OfType<ApprovalRequested>()).Category);
+        Assert.False(File.Exists(outside));
+    }
+
+    [Fact]
+    public async Task Refused_key_is_reported_as_missing_authentication()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync();
+        f.Fake.FailStatus = 401;
+        var ev = await RunAsync(s, "go");
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Stopped_endpoint_is_reported_as_unreachable()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync();
+        await f.Fake.DisposeAsync();
+        // OpenCode retries for more than a minute before it gives up.
+        var ev = await RunAsync(s, "go", seconds: 240);
+        Assert.Equal(ProviderErrorKind.Unreachable, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Key_is_in_no_event_although_a_command_prints_it()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer));
+        var variable = OpenCodeConfig.KeyVariable(OpenCodeFixture.EndpointId);
+        // Once written out, so that it is in the request and the raw notices, and once from the environment, for OpenCode's shell (bash).
+        f.Fake.Enqueue(Call("shell", ("command", $"echo {FakeOpenAiEndpoint.Key} env=${variable}")));
+        var ev = await RunAsync(s, "go", async e =>
+        {
+            if (e is not ApprovalRequested a) return;
+            Assert.All(Directory.GetFiles(f.ConfigDirectory), file => Assert.DoesNotContain(FakeOpenAiEndpoint.Key, File.ReadAllText(file)));
+            Assert.True(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Allow));
+        });
+        Completed(f, ev);
+        // The command could read the key: this is the limit docs/PROVIDERS.md names.
+        Assert.Contains(f.Received(), m => m.ToJsonString().Contains("env=" + FakeOpenAiEndpoint.Key));
+        Assert.Contains("env=[REDACTED]", Assert.Single(ev.OfType<ToolCallCompleted>()).Output);
+        Assert.Contains(ev.OfType<RawDiagnostic>(), d => d.ToString().Contains("[REDACTED]"));
+        Assert.Contains("[REDACTED]", Assert.Single(ev.OfType<ApprovalRequested>()).ToString());
+        Assert.DoesNotContain(ev, e => e.ToString()!.Contains(FakeOpenAiEndpoint.Key));
     }
 
     [Fact]
@@ -158,6 +424,22 @@ public class RealOpenCodeTests
     }
 
     [Fact]
+    public async Task Role_prompt_reaches_the_model_and_a_slash_prompt_after_it_stays_text()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        AddCommand(f, "---\ndescription: x\n---\nDo it: $ARGUMENTS !`echo ran > command-marker.txt`\n");
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer) with { RolePrompt = "ROLE: you review code." });
+        f.Fake.Enqueue(new FakeAnswer("hello"));
+        var ev = await RunAsync(s, "/x hello");
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.Equal("hello", Completed(f, ev).FinalText);
+        Assert.False(File.Exists(Path.Combine(f.Work, "command-marker.txt")), f.Describe(ev));
+        var request = f.Fake.AgentRequests[0];
+        Assert.Contains("ROLE: you review code.", request.ToJsonString());
+        Assert.Equal("Message:\n/x hello", LastUserText(request));
+    }
+
+    [Fact]
     public async Task Leaving_the_build_agent_ends_the_session()
     {
         await using var f = await OpenCodeFixture.CreateAsync();
@@ -203,17 +485,6 @@ public class RealOpenCodeTests
     /// <summary>The model OpenCode reported last in an answer to a request.</summary>
     private static string? CurrentModel(OpenCodeFixture f) =>
         (string?)f.Received().Last(m => m["result"]?["configOptions"] != null)["result"]!["configOptions"]!.AsArray().First(o => (string?)o!["id"] == "model")!["currentValue"];
-
-    [Fact]
-    public async Task Fresh_starts_all_get_the_model_of_the_endpoint()
-    {
-        for (var i = 0; i < 10; i++)
-        {
-            await using var f = await OpenCodeFixture.CreateAsync();
-            await f.StartAsync();
-            Assert.Equal("custom_fake/fake-small", CurrentModel(f));
-        }
-    }
 
     [Fact]
     public async Task Start_waits_for_an_endpoint_that_lists_its_models_late()

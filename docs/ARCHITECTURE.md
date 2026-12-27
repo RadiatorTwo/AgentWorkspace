@@ -20,7 +20,7 @@ OrchestratorToolHandler ── validates, authorises, deduplicates ──► Tas
  ▼
 TaskScheduler ── dependencies, concurrency limits, reader/writer locks on canonical roots
  ▼
-Worker session (own provider process, Claude Code or Codex)
+Worker session (own provider process: Claude Code, Codex or OpenCode)
  │  normalised events, final structured report
  ▼
 TaskResult (worker claims + backend observations) ──► Delivery (Pending → Delivering → Delivered)
@@ -37,6 +37,7 @@ WorkflowEngine ── one continuation message with batched results ──► Co
 | `AgentWorkspace.Persistence` | SQLite database, migrations, stores | Core |
 | `AgentWorkspace.Providers.Claude` | Claude Code adapter (stream-JSON control protocol) | Core, Infrastructure |
 | `AgentWorkspace.Providers.Codex` | Codex adapter (app-server JSON-RPC) | Core, Infrastructure |
+| `AgentWorkspace.Providers.OpenCode` | OpenCode adapter (Agent Client Protocol), also runs custom OpenAI-compatible endpoints | Core, Infrastructure |
 | `AgentWorkspace.Mcp` | loopback MCP server, tool contracts, schema validation | Core |
 | `AgentWorkspace.Orchestration` | scheduler, workflow engine, tool handler, live sessions, prompts, default team, import/export | Core, Infrastructure, Mcp |
 | `AgentWorkspace.Desktop` | Avalonia shell: views, view models, Markdown renderer, notification service, settings | all of the above |
@@ -56,6 +57,12 @@ completed messages, reasoning as reported, tool calls with output, approvals, us
   Rate limit data is also reported as `UsageLimitStatus` events.
 * Local session IDs are separate from provider session/thread IDs; the provider ID is stored for resume.
 * Nothing is inferred: reasoning, usage and file activity are shown only when the provider reports them.
+
+**Registry** (`ProviderRegistry`): the built-in providers are fixed at startup. Custom endpoints are a second set behind them that is replaced as a whole
+whenever saved settings change an endpoint or the OpenCode path, without a restart: readers see either the old or the new list. An ID that belongs to a built-in
+provider is dropped from the set. `Changed` is raised on the thread that changed the list, so UI listeners switch to the UI thread. The same step clears the
+model cache and wakes the scheduler, because a queued task may now be able to run. Running sessions keep the provider they were started with. An endpoint whose
+stored key cannot be used stays in the list and reports why.
 
 Details, capability matrix and verified limitations: [PROVIDERS.md](PROVIDERS.md).
 
@@ -81,7 +88,7 @@ messages and backend continuations queue up.
 * Budgets instead of round limits: tasks per workflow, attempts per task, identical failures (fingerprint), task and idle timeouts,
   consecutive non-progress coordinator turns. Exceeding one stops with a stated reason; the user can continue deliberately.
 * Pause stops dispatching and leaves running work alone. Cancel interrupts the provider turn and propagates to dependents.
-* Retry is never automatic, with one exception: the restart after a usage limit (below).
+* Retry is never automatic, with one exception: the restart after a usage limit or an unreachable endpoint (below).
 
 **Provider fallback** (worker tasks only): an agent has a primary provider (with model and effort) and an ordered list of fallbacks, each with
 its own provider, model and effort (empty = provider default). The list is edited in the agent settings. Coordinator and chat sessions do not
@@ -92,6 +99,10 @@ fall back, but their limit events block the provider for worker dispatch.
   cooldown only if the provider has no unexpired block, so it never overruns a known reset time. A "not reached" status clears the block of
   its own scope (rate limit window or bucket) and the blocks of that provider that were derived from message text or errors. Blocks live in
   memory only and are lost on restart. Expiry is re-checked against the clock at least once a minute and wakes the scheduler.
+* **Unreachable block**: a turn that ends because the provider's endpoint cannot be reached (`ProviderErrorKind.Unreachable`, reported only by the OpenCode
+  adapter) blocks the provider for 5 minutes, unless it is blocked already. The next completed turn on it clears this block; usage limits stay. Everything below
+  applies to it as to a usage limit: the task moves to the next usable entry or waits, and the restart counts towards the same maximum. The block, the cut-off
+  attempt, the notification and the worker prompt say "unreachable" instead of "usage limit".
 * Entry selection (`FallbackSelector`, on every dispatch): the first entry, primary first, whose provider can enforce the agent's permissions
   and is not blocked. The primary is therefore used again as soon as its block expires. A full provider slot (or any other concurrency limit
   or lock) is a wait, never a skip to the next entry. If nothing is usable and at least one entry is only blocked, the task stays queued and
@@ -99,7 +110,7 @@ fall back, but their limit events block the provider for worker dispatch.
 * Automatic restart: when a usage limit ends a worker attempt, the attempt is recorded as cut off, its session is closed and the task goes back
   to the queue. The restart always uses a fresh session, on whatever entry is then usable, and its prompt warns about possible partial changes.
   This also applies to write tasks: it is the one exception to "retry is never automatic" and to the recovery decision for interrupted write
-  tasks, and it applies only to the usage limit. A user interrupt, a cancel or the task timeout wins over it. There are at most 5 such restarts
+  tasks, and it applies only to the usage limit and the unreachable endpoint. A user interrupt, a cancel or the task timeout wins over it. There are at most 5 such restarts
   per task; they do not count against the attempts-per-task budget. The final result also lists the files observed as changed by cut-off attempts.
 * Notifications: a new block and each restart raise a warning; the limit error of a worker task raises no separate error notification. Giving
   up after 5 restarts (the task fails), and a timeout after a limit error, raise an error.
@@ -121,7 +132,7 @@ the first provider acknowledgement. A crash in between leaves `Delivering`; on r
 
 **Recovery** (on startup): tasks that were running become `Interrupted` with a reason; interrupted read-only tasks may be retried, interrupted
 write tasks are never rerun automatically (the user chooses: rerun, mark failed, or mark completed after inspecting the tree). The only automatic
-rerun of a write task is the usage limit restart above. Nothing is
+rerun of a write task is the restart after a usage limit or an unreachable endpoint above. Nothing is
 reverted automatically. Orphaned provider processes are terminated only if PID **and** start time match the stored identity. Pending approvals
 of dead sessions are marked stale and are never replayed.
 
@@ -141,7 +152,8 @@ permission-bypass flag.
 
 SQLite in WAL mode with foreign keys, versioned migrations, one serialised writer. Tables: projects and directories, agents, teams,
 sessions, messages, events (redacted raw diagnostics), workflows, tasks, dependencies, attempts, transitions, results, deliveries, approvals,
-user-input requests, usage, notifications, settings. No credentials are stored; secrets found in logged text are redacted.
+user-input requests, usage, notifications, settings. The only credentials stored are the API keys of custom endpoints, encrypted with Windows DPAPI
+for the current user; secrets found in logged text are redacted.
 
 Data directory: `%LOCALAPPDATA%\AgentWorkspace` (Windows) or the platform equivalent; override with `AGENTWORKSPACE_DATA_DIR`.
 

@@ -271,6 +271,8 @@ public class OpenCodeAdapterTests
         public string? FailNewSession { get; init; }
         /// <summary>Answers a model change without applying it.</summary>
         public bool IgnoreModel { get; init; }
+        /// <summary>Runs after a config option was set and answered; gets its id.</summary>
+        public Action<string, FakeOpenCode>? AfterOption { get; init; }
         public string PromptId { get; private set; } = "";
 
         public FakeOpenCode() => Transport.OnWrite = (line, _) =>
@@ -291,6 +293,7 @@ public class OpenCodeAdapterTests
                     var value = m["params"]!["value"]!.GetValue<string>();
                     switch (m["params"]!["configId"]!.GetValue<string>()) { case "mode": Mode = value; break; case "model": if (!IgnoreModel) Model = value; break; case "effort": Effort = value; break; }
                     Result(id!, Options());
+                    AfterOption?.Invoke(m["params"]!["configId"]!.GetValue<string>(), this);
                     break;
                 case "session/prompt": PromptId = id!; OnPrompt(id!, this); break;
                 case "session/cancel": OnCancel?.Invoke(this); break;
@@ -334,8 +337,8 @@ public class OpenCodeAdapterTests
 
     // "dotnet" stands in for the executable: it is on the PATH of every machine that runs these tests, and the transport is fake.
     private static OpenCodeProvider Provider(FakeOpenCode server, OpenCodeEndpoint? endpoint = null, Func<IReadOnlyCollection<string>>? customIds = null,
-        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null, TimeSpan? modelWait = null) =>
-        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir, ModelWait = modelWait ?? TimeSpan.FromMilliseconds(50) }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
+        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null, TimeSpan? modelWait = null, TimeSpan? cancelGrace = null) =>
+        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir, ModelWait = modelWait ?? TimeSpan.FromMilliseconds(50), CancelGrace = cancelGrace ?? TimeSpan.FromSeconds(15) }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
 
     private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, Func<AgentEvent, Task>? on = null, string prompt = "hi")
     {
@@ -582,6 +585,48 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
+    public async Task Leaving_the_build_agent_while_the_session_starts_is_noticed()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Repeated because the update can also arrive just after the start, which then succeeds and leaves it to the turn.
+        for (var i = 0; i < 50; i++)
+        {
+            var server = new FakeOpenCode { AfterOption = (id, o) => { if (id == "model") { o.Mode = "plan"; o.UpdateOptions(); } } };
+            ProviderErrorKind? kind;
+            try
+            {
+                await using var s = await Provider(server, Endpoint).StartSessionAsync(Opts(), ct);
+                kind = (await RunAsync(s)).OfType<ProviderError>().FirstOrDefault()?.Kind;
+            }
+            catch (ProviderException ex) { kind = ex.Kind; }
+            Assert.Equal(ProviderErrorKind.PolicyUnenforceable, kind);
+        }
+    }
+
+    [Fact]
+    public async Task Update_from_before_the_switch_to_the_build_agent_does_not_count()
+    {
+        // The update with the models still names the agent the session was created with.
+        var server = new FakeOpenCode { Mode = "plan", Models = ["ollama/gemma4:26b"], LateModels = AllModels };
+        await using var s = await Provider(server, Endpoint, modelWait: TimeSpan.FromSeconds(30)).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        Assert.Equal(["mode=build", "model=custom_m/fake-coder"], server.SetOptions());
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+    }
+
+    [Theory]
+    [InlineData("""[{"id":"mode","currentValue":"pl\ud800"}]""")]
+    [InlineData("""[{"id":"mod\ud800","currentValue":"x"},{"id":"mode","currentValue":"plan"}]""")]
+    public async Task Agent_that_cannot_be_read_ends_the_session(string configOptions)
+    {
+        var server = new FakeOpenCode { OnPrompt = (id, o) => { o.Update("{\"sessionUpdate\":\"config_option_update\",\"configOptions\":" + configOptions + "}"); o.Result(id, """{"stopReason":"end_turn"}"""); } };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        Assert.True(SpinWait.SpinUntil(() => server.Transport.Killed, TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
     public async Task Requests_after_leaving_the_build_agent_are_rejected()
     {
         // The user allowed this kind of request for the whole session; the switch overrides that.
@@ -631,6 +676,20 @@ public class OpenCodeAdapterTests
         // The limit belongs to that turn only.
         server.OnPrompt = (id, o) => o.Result(id, """{"stopReason":"end_turn"}""");
         Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Rate_limit_ends_the_turn_even_if_opencode_does_not_answer_the_cancel()
+    {
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Update(Retry(429, ",\"retryAfterMs\":120000")) };
+        await using var s = await Provider(server, Endpoint, cancelGrace: TimeSpan.FromMilliseconds(100)).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = (await RunAsync(s)).Where(e => e is not RawDiagnostic).ToList();
+        Assert.Equal([typeof(UsageLimitStatus), typeof(ProviderError), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+        Assert.InRange((((UsageLimitStatus)ev[0]).ResetsAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, 100, 120);
+        Assert.Equal(ProviderErrorKind.UsageLimit, ((ProviderError)ev[1]).Kind);
+        Assert.Equal(TurnOutcome.Failed, ((TurnCompleted)ev[2]).Outcome);
+        Assert.Single(server.Sent("session/cancel"));
+        Assert.True(SpinWait.SpinUntil(() => server.Transport.Killed, TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
@@ -691,6 +750,17 @@ public class OpenCodeAdapterTests
         var only = Assert.Single(resumed.Sent("session/prompt"));
         Assert.Equal("ses_old", only["sessionId"]!.GetValue<string>());
         Assert.Equal("""[{"type":"text","text":"three"}]""", only["prompt"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Role_prompt_does_not_turn_a_slash_prompt_into_a_command()
+    {
+        var server = new FakeOpenCode();
+        await using var s = await Provider(server).StartSessionAsync(Opts() with { RolePrompt = "be brief" }, TestContext.Current.CancellationToken);
+        await RunAsync(s, prompt: "/x hello");
+        // OpenCode leaves blocks for the assistant out when it looks for a command, so the text block has to be safe by itself.
+        Assert.Equal("""[{"type":"text","text":"be brief","annotations":{"audience":["assistant"]}},{"type":"text","text":"Message:\n/x hello"}]""",
+            Assert.Single(server.Sent("session/prompt"))["prompt"]!.ToJsonString());
     }
 
     [Fact]

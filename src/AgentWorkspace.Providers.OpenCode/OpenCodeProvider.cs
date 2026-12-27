@@ -14,6 +14,8 @@ public sealed class OpenCodeProviderOptions
     public string ConfigDirectory { get; set; } = "";
     /// <summary>How long a custom endpoint's models may take to appear after a session has started.</summary>
     public TimeSpan ModelWait { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>How long OpenCode may take to end a turn that the adapter cancelled because of a usage limit.</summary>
+    public TimeSpan CancelGrace { get; set; } = TurnPump.InterruptGrace;
 }
 
 /// <summary>OpenCode adapter using the Agent Client Protocol (<c>opencode acp</c>) over stdio.</summary>
@@ -34,10 +36,12 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
 
     public ProviderCapabilities Capabilities { get; } = new()
     {
-        Streaming = Support.NotVerified, SessionResume = Support.NotVerified, Interrupt = Support.NotVerified, HostApprovals = Support.NotVerified,
-        ModelDiscovery = Support.NotVerified, Effort = Support.NotVerified, McpClient = Support.NotVerified, UsageReporting = Support.NotVerified,
-        ReasoningSummaries = Support.NotVerified, OsSandbox = Support.Unsupported,
-        Notes = "Not yet verified against a real OpenCode.",
+        // Each "Supported" is proven by a test in RealOpenCodeTests; docs/PROVIDERS.md names them.
+        Streaming = Support.Supported, SessionResume = Support.Supported, Interrupt = Support.Supported, HostApprovals = Support.Supported,
+        ModelDiscovery = Support.Supported, Effort = Support.NotVerified, McpClient = Support.Supported, UsageReporting = Support.Supported,
+        ReasoningSummaries = Support.Supported, OsSandbox = Support.Unsupported,
+        Notes = "Verified with OpenCode 2.6.7 (opencode acp) and a fake model on localhost, not with a real model or login. " +
+            "A project opencode.json that redefines the build agent's permissions can silence \"Ask\"; \"Deny\" for read, write, commands and network holds.",
     };
 
     public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);
@@ -132,7 +136,7 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         var model = endpoint == null || o.Model.Length == 0 ? o.Model : $"{endpoint.Id}/{o.Model}";
         // Processes of one session can overlap (a restart while the old one closes). Each needs its own file: without it OpenCode would not ask for permission.
         var (rpc, configPath) = StartServer(o.WorkingDirectory, $"{o.LocalSessionId}-{Guid.NewGuid():N}", o.Permissions);
-        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, options.ModelWait, redactor, ct).ConfigureAwait(false); }
+        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, options.ModelWait, options.CancelGrace, redactor, ct).ConfigureAwait(false); }
         catch
         {
             try { await rpc.DisposeAsync().ConfigureAwait(false); }
