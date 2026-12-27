@@ -31,6 +31,7 @@ public static class ServiceRegistration
         s.AddSingleton<IProviderRegistry>(sp => sp.GetRequiredService<ProviderRegistry>());
         s.AddSingleton<ProviderLimitTracker>();
         s.AddSingleton<LiveSessionManager>();
+        s.AddSingleton<SessionCleanup>();
         s.AddSingleton<TaskScheduler>();
         s.AddSingleton<WorkflowEngine>();
         s.AddSingleton(sp => new Lazy<WorkflowEngine>(sp.GetRequiredService<WorkflowEngine>));
@@ -43,7 +44,7 @@ public static class ServiceRegistration
 }
 
 /// <summary>Startup/shutdown sequencing shared by the desktop host and the tests.</summary>
-public sealed class AppRuntime(Database db, McpServer mcp, TaskScheduler scheduler, WorkflowEngine engine, LiveSessionManager live, IAgentStore agents, IApprovalStore approvals)
+public sealed class AppRuntime(Database db, McpServer mcp, TaskScheduler scheduler, WorkflowEngine engine, LiveSessionManager live, IAgentStore agents, IApprovalStore approvals, ISettingsStore settings)
 {
     public int RecoveredTasks { get; private set; }
 
@@ -52,7 +53,7 @@ public sealed class AppRuntime(Database db, McpServer mcp, TaskScheduler schedul
     {
         await db.InitializeAsync().ConfigureAwait(false);
         if (afterDatabaseReady != null) await afterDatabaseReady().ConfigureAwait(false);
-        if (seedDefaults) await DefaultTeams.SeedAsync(agents).ConfigureAwait(false);
+        if (seedDefaults) await DefaultTeams.SeedAsync(agents, settings).ConfigureAwait(false);
         // Approvals of a previous process can never be answered; they are marked stale, not replayed.
         await approvals.MarkAllPendingStaleAsync().ConfigureAwait(false);
         RecoveredTasks = await scheduler.RecoverAsync().ConfigureAwait(false);

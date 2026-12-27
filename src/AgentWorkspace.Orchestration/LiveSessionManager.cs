@@ -15,7 +15,7 @@ namespace AgentWorkspace.Orchestration;
 /// and publishes normalized events. Contains no scheduling logic.
 /// </summary>
 public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStore sessions, IApprovalStore approvals, ITaskStore tasks,
-    OrchestrationEvents events, INotificationSink notify, IClock clock, ProviderLimitTracker limits, ILogger<LiveSessionManager> logger) : IAsyncDisposable
+    OrchestrationEvents events, INotificationSink notify, IClock clock, ProviderLimitTracker limits, ISettingsStore settings, ILogger<LiveSessionManager> logger) : IAsyncDisposable
 {
     private sealed class Live(IAgentSession session, string providerId, string agentName)
     {
@@ -60,6 +60,7 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
     public async Task<IAgentSession> EnsureStartedAsync(AgentSessionRecord record, AgentDefinition agent, Project project, bool coordinator, McpServerRef? mcp, TimeSpan? idleTimeout, CancellationToken ct)
     {
         if (_live.TryGetValue(record.Id, out var existing)) return existing.Session;
+        if (!agent.Enabled) throw new ProviderException(ProviderErrorKind.Other, $"The agent '{agent.Name}' is disabled. Enable it in Settings > Agents.");
         var provider = providers.Find(agent.ProviderId) ?? throw new ProviderException(ProviderErrorKind.Unsupported, $"Unknown provider '{agent.ProviderId}' for agent '{agent.Name}'.");
         var effective = provider.DescribeEffectivePolicy(agent.Permissions);
         var blocked = effective.Unenforceable.ToList();
@@ -70,13 +71,14 @@ public sealed class LiveSessionManager(IProviderRegistry providers, ISessionStor
         if (resolved.Warning != null) notify.Notify(NotificationSeverity.Warning, "Model not in provider list", resolved.Warning, agent.Name);
         var roots = project.AllDirectories.ToList();
         var cwd = roots[0];
+        var shared = await DefaultTeams.GetSharedPromptAsync(settings).ConfigureAwait(false);
         IAgentSession session;
         try
         {
             session = await provider.StartSessionAsync(new SessionOptions
             {
                 LocalSessionId = record.Id, WorkingDirectory = cwd, AdditionalDirectories = roots.Skip(1).ToList(), Model = resolved.Model, Effort = resolved.Effort,
-                RolePrompt = Prompts.RolePrompt(agent, project, coordinator), Permissions = agent.Permissions, OrchestratorMcp = mcp,
+                RolePrompt = Prompts.RolePrompt(agent, project, coordinator, shared), Permissions = agent.Permissions, OrchestratorMcp = mcp,
                 ResumeProviderSessionId = record.ProviderSessionId, IdleTimeout = idleTimeout,
             }, ct).ConfigureAwait(false);
         }

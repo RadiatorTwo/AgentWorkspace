@@ -29,6 +29,13 @@ public sealed partial class ProviderInfoViewModel(IAgentProvider provider) : Obs
     /// <summary>Until when a usage limit or an unreachable endpoint blocks the provider. Empty while it is free.</summary>
     [ObservableProperty] private string _limitText = "";
     public IReadOnlyList<ModelInfo> ModelInfos { get; set; } = [];
+    /// <summary>The user's own limit of tasks running at once on this provider. Empty: <see cref="DefaultConcurrency"/> applies.</summary>
+    [ObservableProperty] private decimal? _concurrency;
+    /// <summary>The limit without a value from the user.</summary>
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ConcurrencyHint))] private int _defaultConcurrency;
+    public string ConcurrencyHint => SettingsService.UsesOpenCode(provider.Id)
+        ? $"Empty: {DefaultConcurrency}. Every agent on this provider shares the limit, because they share one inference server."
+        : $"Empty: {DefaultConcurrency}, the limit per provider under Orchestration.";
 }
 
 /// <summary>One custom endpoint in the editor. The stored key is held only in its encrypted form and is never shown.</summary>
@@ -152,6 +159,7 @@ public sealed partial class AgentEditorItem : ObservableObject
     public AgentEditorItem(AgentDefinition a, SettingsViewModel owner)
     {
         _owner = owner; Id = a.Id; ProjectId = a.ProjectId; TemplateId = a.TemplateId; ModelPreference = a.ModelPreference;
+        _priority = a.Priority; _background = a.Background; _enabled = a.Enabled;
         _name = a.Name; _providerId = a.ProviderId; _model = a.Model; _effort = a.Effort; _roleType = a.RoleType; _prompt = a.Prompt; _maxConcurrency = a.MaxConcurrency;
         foreach (var c in Enum.GetValues<PermissionCategory>()) Permissions.Add(new PermissionRow(c, a.Permissions.Get(c), Touch));
         foreach (var f in a.Fallbacks) Fallbacks.Add(new FallbackRowViewModel(f, owner, Touch));
@@ -169,6 +177,12 @@ public sealed partial class AgentEditorItem : ObservableObject
     public ObservableCollection<string> ModelOptions { get; } = [];
     public ObservableCollection<string> EffortOptions { get; } = [];
     public static IReadOnlyList<AgentRoleType> RoleTypes { get; } = Enum.GetValues<AgentRoleType>();
+    public static IReadOnlyList<AgentPriority> Priorities { get; } = Enum.GetValues<AgentPriority>();
+    /// <summary>One of the built-in templates, which can be reset to its default configuration.</summary>
+    public bool IsBuiltIn => DefaultTeams.Find(Id) != null;
+    [ObservableProperty] private AgentPriority _priority;
+    [ObservableProperty] private bool _background;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(Display))] private bool _enabled;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(Display))] private string _name;
     private string _providerId;
     [ObservableProperty] private string _model;
@@ -180,7 +194,7 @@ public sealed partial class AgentEditorItem : ObservableObject
     [ObservableProperty] private bool _isValid = true;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(Display))] private bool _isDirty;
     [ObservableProperty] private string _scopeText = "Global template";
-    public string Display => (IsOverride ? "↳ " : "") + Name + (IsDirty ? " *" : "");
+    public string Display => (IsOverride ? "↳ " : "") + Name + (Enabled ? "" : " (disabled)") + (IsDirty ? " *" : "");
 
     /// <summary>The empty selection a ComboBox writes back when the provider leaves its list is ignored: the agent keeps its provider until the user picks another.</summary>
     public string ProviderId
@@ -208,6 +222,9 @@ public sealed partial class AgentEditorItem : ObservableObject
     partial void OnRoleTypeChanged(AgentRoleType value) => Touch();
     partial void OnPromptChanged(string value) => Touch();
     partial void OnMaxConcurrencyChanged(decimal? value) => Touch();
+    partial void OnPriorityChanged(AgentPriority value) => Touch();
+    partial void OnBackgroundChanged(bool value) => Touch();
+    partial void OnEnabledChanged(bool value) => Touch();
 
     [RelayCommand]
     private void AddFallback()
@@ -259,6 +276,7 @@ public sealed partial class AgentEditorItem : ObservableObject
         Id = Id, Name = Name.Trim(), ProviderId = ProviderId, Model = (Model ?? "").Trim(), Effort = (Effort ?? "").Trim(), ModelPreference = ModelPreference, RoleType = RoleType, Prompt = Prompt ?? "",
         Fallbacks = Fallbacks.Select(f => f.ToFallback()).ToList(),
         Permissions = Policy(), MaxConcurrency = (int)Math.Clamp(MaxConcurrency ?? 1, 1, 16), ProjectId = ProjectId, TemplateId = TemplateId,
+        Priority = Priority, Background = Background, Enabled = Enabled,
     };
 }
 
@@ -314,6 +332,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _openCodePath = c.OpenCodePath;
         foreach (var e in c.CustomEndpoints) Endpoints.Add(new CustomEndpointRow(e));
         _globalConcurrency = c.GlobalConcurrency; _perProviderConcurrency = c.PerProviderConcurrency; _perProjectConcurrency = c.PerProjectConcurrency; _allowParallelWriters = c.AllowParallelWriters;
+        _requireIndependentReview = c.RequireIndependentReview;
         _maxTasks = c.Budget.MaxTasks; _maxAttempts = c.Budget.MaxAttemptsPerTask; _maxNonProgress = c.Budget.MaxNonProgressContinuations; _maxIdenticalFailures = c.Budget.MaxIdenticalFailures;
         _taskTimeoutMinutes = c.Budget.TaskTimeoutMinutes; _taskIdleTimeoutMinutes = c.Budget.TaskIdleTimeoutMinutes;
         _theme = c.Theme; _toastsEnabled = c.ToastsEnabled; _toastSeconds = c.ToastSeconds; _toastMinSeverity = c.ToastMinSeverity;
@@ -339,7 +358,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var all = _s.Providers.All;
         if (Providers.Select(i => i.Provider).SequenceEqual(all)) return;
-        Sync(Providers, all, i => i.Provider, p => { var info = new ProviderInfoViewModel(p); UpdateLimitText(info); return info; });
+        Sync(Providers, all, i => i.Provider, p =>
+        {
+            var info = new ProviderInfoViewModel(p);
+            if (_s.Settings.Current.ProviderConcurrency.FirstOrDefault(x => string.Equals(x.Key, p.Id, StringComparison.OrdinalIgnoreCase)) is { Key: not null, Value: var limit }) info.Concurrency = limit;
+            UpdateLimitText(info);
+            return info;
+        });
+        ShowDefaultConcurrency();
         var before = ProviderIds.ToList();
         Sync(ProviderIds, all.Select(p => p.Id).ToList(), id => id, id => id);
         foreach (var gone in _models.Keys.Except(ProviderIds).ToList()) _models.Remove(gone);
@@ -366,6 +392,13 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             else if (from != i) items.Move(from, i);
         }
         while (items.Count > sources.Count) items.RemoveAt(items.Count - 1);
+    }
+
+    private void ShowDefaultConcurrency()
+    {
+        var current = _s.Settings.Current;
+        foreach (var info in Providers)
+            info.DefaultConcurrency = SettingsService.UsesOpenCode(info.Provider.Id) ? SettingsService.LocalInferenceConcurrency : current.PerProviderConcurrency;
     }
 
     private void RefreshAgentOptions()
@@ -404,6 +437,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private decimal? _perProviderConcurrency;
     [ObservableProperty] private decimal? _perProjectConcurrency;
     [ObservableProperty] private bool _allowParallelWriters;
+    [ObservableProperty] private bool _requireIndependentReview;
+    /// <summary>The rules every agent gets in front of its own prompt.</summary>
+    [ObservableProperty] private string _sharedPrompt = "";
     [ObservableProperty] private decimal? _maxTasks;
     [ObservableProperty] private decimal? _maxAttempts;
     [ObservableProperty] private decimal? _maxNonProgress;
@@ -421,6 +457,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public async Task LoadAsync()
     {
+        var shared = await DefaultTeams.GetSharedPromptAsync(_s.SettingsStore);
+        _s.Pump.Post(() => SharedPrompt = shared);
         await ReloadRolesAsync();
         await RefreshProvidersAsync();
     }
@@ -602,6 +640,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             OpenCodePath = OpenCodePath, CustomEndpoints = endpoints.Select(e => e.Settings).ToList(),
             ClaudePath = ClaudePath, ClaudeSettingSources = ClaudeSettingSources, CodexPath = CodexPath, CodexDisableUserMcpServers = CodexDisableUserMcpServers,
             GlobalConcurrency = (int)(GlobalConcurrency ?? 4), PerProviderConcurrency = (int)(PerProviderConcurrency ?? 3), PerProjectConcurrency = (int)(PerProjectConcurrency ?? 4), AllowParallelWriters = AllowParallelWriters,
+            RequireIndependentReview = RequireIndependentReview,
+            ProviderConcurrency = Providers.Where(p => p.Concurrency != null).ToDictionary(p => p.Provider.Id, p => (int)p.Concurrency!.Value, StringComparer.OrdinalIgnoreCase),
             Budget = new WorkflowBudget
             {
                 MaxTasks = (int)(MaxTasks ?? 1000), MaxAttemptsPerTask = (int)(MaxAttempts ?? 3), MaxNonProgressContinuations = (int)(MaxNonProgress ?? 3), MaxIdenticalFailures = (int)(MaxIdenticalFailures ?? 3),
@@ -611,6 +651,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         });
         foreach (var (row, saved) in endpoints) row.Saved(saved);
         _removalWarned = null;
+        _s.Pump.Post(ShowDefaultConcurrency);
         _s.Pump.Post(() => Message = $"Settings saved {DateTime.Now:HH:mm:ss}. Limits apply to newly dispatched tasks; budgets to new workflows.");
         await RefreshProvidersAsync();
         // The registry replaces its list on a change, and the main window has then checked the providers by itself.
@@ -733,6 +774,31 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         await _main.OnRolesChangedAsync();
     });
 
+    /// <summary>Writes the built-in configuration back over the selected agent, if it is one of the nine built-in ones.</summary>
+    [RelayCommand]
+    private Task ResetAgent() => _s.RunAsync("Reset agent", async () =>
+    {
+        if (SelectedAgent is not { IsBuiltIn: true } a) { Message = "This is not one of the built-in agents, so it has no default. 'Reset all agents…' deletes everything and creates the nine built-in agents again."; return; }
+        if (!await _s.Dialogs.ConfirmAsync("Reset agent", $"Reset '{a.Name}' to its default configuration? Everything you changed in it is replaced.", "Reset")) return;
+        await DefaultTeams.ResetAgentAsync(_s.Agents, a.Id);
+        Message = $"'{DefaultTeams.Find(a.Id)!.Name}' is back at its default configuration.";
+        await ReloadRolesAsync(a.Id);
+        await _main.OnRolesChangedAsync();
+    });
+
+    /// <summary>Deletes every agent and team and creates the built-in ones again.</summary>
+    [RelayCommand]
+    private Task ResetAllAgents() => _s.RunAsync("Reset all agents", async () =>
+    {
+        if (!await _s.Dialogs.ConfirmAsync("Reset all agents", "Delete ALL agents and teams and create the built-in ones again?\n\n"
+            + $"Every agent is deleted, including the ones you created yourself and all project overrides. Every team is deleted. Then the {DefaultTeams.RecompAgents.Count} built-in agents and the team "
+            + $"'{DefaultTeams.RecompTeamName}' are created as in a new installation, and every project uses that team.\n\nThis cannot be undone. Export your agents first if you want to keep them.", "Delete and reset")) return;
+        await DefaultTeams.ResetAllAsync(_s.Agents, _s.Projects);
+        Message = $"All agents and teams were deleted. The {DefaultTeams.RecompAgents.Count} built-in agents and '{DefaultTeams.RecompTeamName}' were created again.";
+        await ReloadRolesAsync(null, DefaultTeams.RecompTeamId);
+        await _main.OnRolesChangedAsync();
+    });
+
     [RelayCommand]
     private Task DeleteAgent() => _s.RunAsync("Delete agent", async () =>
     {
@@ -753,6 +819,31 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         var agents = await _s.Agents.ListAgentsAsync();
         var t = new TeamEditorItem(new TeamDefinition { Id = Ids.New("team"), Name = "New team", CoordinatorAgentId = "" }, agents);
         Teams.Add(t); SelectedTeam = t;
+    }
+
+    /// <summary>A copy of the selected team with the same members and coordinator. The agents themselves are shared, not copied.</summary>
+    [RelayCommand]
+    private async Task DuplicateTeam()
+    {
+        if (SelectedTeam is not { } src) return;
+        var agents = await _s.Agents.ListAgentsAsync();
+        var copy = new TeamEditorItem(src.ToDefinition() with { Id = Ids.New("team"), Name = src.Name.Trim() + " (copy)" }, agents);
+        Teams.Add(copy); SelectedTeam = copy;
+        Message = "The copy is saved with 'Save team'.";
+    }
+
+    [RelayCommand]
+    private Task SaveSharedPrompt() => _s.RunAsync("Save shared prompt", async () =>
+    {
+        await _s.SettingsStore.SetAsync(DefaultTeams.SharedPromptKey, (SharedPrompt ?? "").Trim());
+        Message = "Shared prompt saved. Running sessions keep theirs; new sessions use the new one.";
+    });
+
+    [RelayCommand]
+    private void ResetSharedPrompt()
+    {
+        SharedPrompt = DefaultTeams.SharedPrompt;
+        Message = "The built-in shared prompt is shown. It is saved with 'Save shared prompt'.";
     }
 
     [RelayCommand]

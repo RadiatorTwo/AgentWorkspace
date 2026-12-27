@@ -61,14 +61,14 @@ Successful calls return one JSON object as text content. Failures return `isErro
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_agents` | – | team members (without the caller): `agent_id`, `name`, `role`, `provider`, `model`, `can_write`, `can_run_commands`, `responsibility`, `running_tasks`, `queued_tasks` |
+| `list_agents` | – | team members (without the caller): `agent_id`, `name`, `role`, `provider`, `model`, `can_write`, `can_run_commands`, `can_commit`, `can_push`, `priority` (`low`/`normal`/`high`), `execution` (`foreground`/`background`), `responsibility`, `running_tasks`, `queued_tasks`. Disabled agents are not listed and cannot be assigned tasks (`unknown_agent`) |
 | `get_agent_status` | `agent_id` | the agent's running and queued tasks |
 
 ### Creating work
 
 | Tool | Arguments | Behaviour |
 |---|---|---|
-| `create_task` | `agent_id`, `title`, `instructions`, optional `working_directory`, `depends_on`, `priority`, `intent`, `file_scope`, `completion_criteria`, `idempotency_key` | persists a task in state `Created` without scheduling it |
+| `create_task` | `agent_id`, `title`, `instructions`, optional `working_directory`, `depends_on`, `priority`, `intent`, `file_scope`, `completion_criteria`, `idempotency_key`, `exclusive` (runs alone, for a benchmark) | persists a task in state `Created` without scheduling it |
 | `delegate_task` | either `task_id` (from `create_task`) or the fields of `create_task` | creates and/or schedules; returns immediately with `task_id` and state (`Queued` or `WaitingForDependency`) |
 | `delegate_batch` | `tasks[]` (1–50), each with the task fields plus optional `key`; `depends_on` may reference keys of the same batch or existing task IDs | atomic creation with DAG validation; returns the key → task ID mapping |
 | `send_agent_message` | `task_id` (finished), `message`, optional `intent` | queues a follow-up task that **resumes the same worker session** (context kept) while the session's provider is usable; otherwise a fresh session gets the earlier task's instructions and result; returns the new task ID |
@@ -104,7 +104,7 @@ Such attempts are not counted in `attempts` (task status and lists) or `attempt`
 | `cancel_task` | `task_id`, optional `reason` | cancels; a running provider turn is interrupted; dependent tasks are cancelled as well |
 | `retry_task` | `task_id`, optional `additional_instructions` | explicit new attempt of a failed or cancelled task, subject to attempt and failure-cycle budgets. Interrupted **write** tasks are refused (`recovery_decision_required`) |
 | `request_user_input` | `question`, optional `options[]` | persists a question, shows it to the user and marks the workflow as waiting; the answer arrives with the next continuation |
-| `complete_workflow` | `summary` | marks the workflow completed; rejected with the list of blockers while anything is open |
+| `complete_workflow` | `summary` | marks the workflow completed; rejected with the list of blockers while anything is open. With the setting "review before completion" (default on) a completed write task without a later completed review by another agent is a blocker (`unreviewed_write_task`) |
 
 The end of a coordinator turn is **not** workflow completion. A workflow ends only through `complete_workflow`, a user cancellation, or the
 non-progress guard (the coordinator ended several consecutive turns without delegating, asking or completing while unresolved tasks exist; the workflow then waits for the user).

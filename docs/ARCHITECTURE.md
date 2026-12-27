@@ -79,6 +79,15 @@ messages and backend continuations queue up.
 * A task becomes runnable when all dependencies completed. Failed or cancelled dependencies cancel their dependents.
 * Limits: global, per provider, per agent, per project. The coordinator's own session does not occupy a worker slot, so a coordinator that
   waits for results cannot starve the worker it is waiting for.
+* A provider stands for one inference resource. Each provider can have its own limit (Settings > Providers); without one, OpenCode and
+  every custom endpoint run one task at a time, the others the general per-provider limit. All agents on a provider share its limit,
+  whatever their identity. Only scheduled tasks count: a chat the user opens with an agent is not held back by it.
+* Order of the queue: task priority, then foreground agents before background agents, then the agent's priority, then age.
+  Tasks of a background agent take no global or project slot; the provider limit, the agent limit and the writer lock apply to them.
+  A running background writer therefore still holds back other writers in the same directory tree.
+* A task marked `exclusive` (a benchmark) starts only when nothing runs, nothing starts beside it, and tasks behind it in the queue wait.
+  Chats and coordinator turns are not tasks and are not stopped by it.
+* A disabled agent gets no session: its queued tasks wait with the reason shown, the tools do not list it and refuse to assign to it.
 * Reader/writer exclusion per canonical directory root: any number of readers, or exactly one writer. Roots are compared after resolving
   symlinks and junctions, across all projects, so two projects that share a directory cannot write concurrently. Review tasks are readers:
   they wait for a running writer and block new writers while they run, so they see a stable tree.
@@ -136,6 +145,35 @@ rerun of a write task is the restart after a usage limit or an unreachable endpo
 reverted automatically. Orphaned provider processes are terminated only if PID **and** start time match the stored identity. Pending approvals
 of dead sessions are marked stale and are never replayed.
 
+### Built-in templates
+
+One built-in agent may commit and push: the Recomp Assistant (git commit, git push and commands on Allow). All others have both on Deny.
+The coordinator's prompt routes commits to it after QA passed or when the user asks.
+
+`DefaultTeams` holds nine agent templates and the team "Static Recompilation Team" under fixed IDs, and a template version. At start,
+templates newer than the version stored under `templates.seeded_version` are written; an installation without that value that has the
+first six agents counts as version 1. An existing record is never overwritten, a deleted one is not created again, and a template is
+skipped while another agent has its name. New agents are added to the built-in team if it still exists. Only the two resets write defaults: "Reset selected" writes one built-in agent back; "Reset all agents" deletes every agent and team, the user's own and project overrides included, creates the nine agents and the team again and puts every project on that team. Templates are written whether or not their provider is installed; the agent
+panel and the editor mark a provider that is not available.
+
+The rules for every agent are one stored text (`agents.shared_prompt`, editable under Settings > Teams), not part of any agent. A
+session's role prompt is: shared rules, the agent's prompt, the protocol with the git rule from the agent's permissions, the project's
+instructions.
+
+What is enforced by the application and what is only said in a prompt:
+
+| Rule | Enforced by |
+|---|---|
+| Only the coordinator delegates | tool scope of the session and `Delegation` permission |
+| Write, commands, network, commit, push | the provider's sandbox and approval mechanism, as far as the adapter reports it as enforced (Settings > Agents shows it per row) |
+| One task at a time on a local inference server | scheduler (provider limit) |
+| Dependencies, one writer per directory tree, timeouts, cancellation | scheduler |
+| No second task with the same assignment | fingerprint and idempotency key |
+| Review by another agent before completion | `complete_workflow`, when the setting is on (default) |
+| Exclusive benchmark task | scheduler, among tasks |
+| File scope of a task | prompt only; it also decides whether two writers may run in parallel when that option is on |
+| No branches, worktrees, project copies; routing table; "do not duplicate local work" | prompt only |
+
 ## Permissions
 
 Per agent: Allow / Ask / Deny for read, write, commands, network, external directories, Git commit, Git push and delegation. Each provider
@@ -144,8 +182,9 @@ configured value. If a required restriction cannot be enforced the session is no
 permission-bypass flag.
 
 * Coordinators are read-only by default and are the only sessions with orchestrator tools.
-* Chat sessions (coordinator and direct chats) run outside the scheduler's writer lock; for them `Allow` on write and commands is downgraded
-  to `Ask`, so every modification is an explicit approval. Scheduled write tasks hold the writer lock and use the agent's policy.
+* Chat sessions (coordinator and direct chats) run outside the scheduler's writer lock and use the agent's policy unchanged, like scheduled
+  write tasks, which hold the writer lock. A chat with `Allow` on write or commands can therefore modify files while a scheduled task writes.
+* The role prompt states the git rule from the agent's policy (`Prompts.GitRule`): commit and push are each capped by the command level.
 * Approvals are persisted, correlated with the provider's request ID, shown in a dedicated panel, answerable once, and cancellable.
 
 ## Persistence

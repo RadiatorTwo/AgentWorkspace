@@ -76,6 +76,17 @@
   </Application.Resources>
   <Application.Styles>
     <FluentTheme DensityStyle="Compact" />
+    <!-- Scrollbars stay at full width instead of collapsing to a thin line when the pointer leaves.
+         ListBox and TextBox pass the attached value into their template, so they need it too. -->
+    <Style Selector="ScrollViewer">
+      <Setter Property="AllowAutoHide" Value="False" />
+    </Style>
+    <Style Selector="ListBox">
+      <Setter Property="ScrollViewer.AllowAutoHide" Value="False" />
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="ScrollViewer.AllowAutoHide" Value="False" />
+    </Style>
     <Style Selector="Window">
       <Setter Property="Background" Value="{DynamicResource AppBackgroundBrush}" />
       <Setter Property="FontSize" Value="13" />
@@ -152,6 +163,12 @@
     </Style>
     <Style Selector="Ellipse.dot.running">
       <Setter Property="Fill" Value="{DynamicResource InfoBrush}" />
+    </Style>
+    <Style Selector="Ellipse.dot.waiting">
+      <Setter Property="Fill" Value="{DynamicResource WarningBrush}" />
+    </Style>
+    <Style Selector="TextBlock.strong">
+      <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
     <Style Selector="Ellipse.dot.done">
       <Setter Property="Fill" Value="{DynamicResource SuccessBrush}" />

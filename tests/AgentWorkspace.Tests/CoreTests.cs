@@ -76,7 +76,7 @@ public class CoreTests
         await using var again = new Database(path);
         await again.InitializeAsync();   // reopening applies no migration twice
         Assert.Equal("1", await new SettingsStore(again).GetAsync("a"));
-        Assert.Equal(2L, await again.ReadAsync(c => (long)c.CreateCommandText("SELECT COUNT(*) FROM schema_migrations;")!));
+        Assert.Equal(3L, await again.ReadAsync(c => (long)c.CreateCommandText("SELECT COUNT(*) FROM schema_migrations;")!));
     }
 
     [Fact]
@@ -148,8 +148,21 @@ public class CoreTests
         Assert.Equal(PermissionLevel.Deny, coord.Permissions.Write);                      // read-only coordinator by default
         Assert.Equal(PermissionLevel.Allow, coord.Permissions.Delegation);
         Assert.All(DefaultTeams.RecompAgents.Where(a => a != coord), a => Assert.Equal(PermissionLevel.Deny, a.Permissions.Delegation)); // no recursive delegation
-        Assert.All(DefaultTeams.RecompAgents, a => { Assert.Equal(PermissionLevel.Deny, a.Permissions.GitCommit); Assert.Equal(PermissionLevel.Deny, a.Permissions.GitPush); Assert.NotEmpty(a.Prompt); });
-        Assert.Equal(["claude", "claude", "codex", "codex", "claude", "claude"], DefaultTeams.RecompAgents.Select(a => a.ProviderId));
+        Assert.All(DefaultTeams.RecompAgents, a => Assert.NotEmpty(a.Prompt));
+        // Exactly one agent commits and pushes, and it can run the commands for it.
+        var committer = Assert.Single(DefaultTeams.RecompAgents, a => a.Permissions.GitCommit != PermissionLevel.Deny || a.Permissions.GitPush != PermissionLevel.Deny);
+        Assert.Equal(("Recomp Assistant", PermissionLevel.Allow, PermissionLevel.Allow, PermissionLevel.Allow), (committer.Name, committer.Permissions.GitCommit, committer.Permissions.GitPush, committer.Permissions.Commands));
+        Assert.Contains("Commit and push: Recomp Assistant", coord.Prompt);
+        Assert.Equal(["claude", "claude", "codex", "codex", "claude", "claude", "opencode", "opencode", "opencode"], DefaultTeams.RecompAgents.Select(a => a.ProviderId));
+        Assert.Equal(9, DefaultTeams.RecompAgents.Select(a => a.Id).Distinct().Count());
+        Assert.Equal(9, DefaultTeams.RecompAgents.Select(a => a.Name).Distinct().Count());
+        // The local agents wait behind the others and never write unless their role is maintenance; no model is named for them.
+        var local = DefaultTeams.RecompAgents.Where(a => a.ProviderId == "opencode").ToList();
+        Assert.All(local, a => Assert.Equal((AgentPriority.Low, true, ""), (a.Priority, a.Background, a.Model)));
+        Assert.All(DefaultTeams.RecompAgents.Except(local), a => Assert.False(a.Background));
+        Assert.Equal(["Recomp Developer", "Performance Engineer", "Recomp Assistant", "Local Maintenance Agent"], DefaultTeams.RecompAgents.Where(a => a.Permissions.Write != PermissionLevel.Deny).Select(a => a.Name));
+        Assert.Equal(["Recomp Coordinator", "Local Function Analyst", "Local Code Auditor"], DefaultTeams.RecompAgents.Where(a => a.Permissions.Commands == PermissionLevel.Deny).Select(a => a.Name));
+        Assert.All(DefaultTeams.RecompAgents, a => Assert.True(a.Enabled));
         Assert.All(DefaultTeams.RecompAgents.Where(a => a.ProviderId == "codex"), a => Assert.Equal("", a.Model)); // no hardcoded Codex model IDs
         Assert.NotNull(new TeamDefinition { Id = "t", Name = "t", CoordinatorAgentId = "x", MemberAgentIds = ["a"] }.Validate([]));
     }

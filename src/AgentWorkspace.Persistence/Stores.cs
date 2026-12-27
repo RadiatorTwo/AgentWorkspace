@@ -58,6 +58,7 @@ public sealed class AgentStore(Database db) : IAgentStore
         Id = r.S("id"), Name = r.S("name"), ProviderId = r.S("provider_id"), Model = r.S("model"), Effort = r.S("effort"), ModelPreference = r.S("model_preference"),
         RoleType = r.En<AgentRoleType>("role_type"), Prompt = r.S("prompt"), Permissions = Json.From<PermissionPolicy>(r.S("permissions_json")),
         MaxConcurrency = r.I("max_concurrency"), ProjectId = r.Str("project_id"), TemplateId = r.Str("template_id"),
+        Priority = r.En<AgentPriority>("priority"), Background = r.B("background"), Enabled = r.B("enabled"),
         Fallbacks = ReadFallbacks(r.S("fallbacks_json")),
     };
 
@@ -73,11 +74,11 @@ public sealed class AgentStore(Database db) : IAgentStore
     public Task UpsertAgentAsync(AgentDefinition a) => db.WriteAsync((c, tx) =>
     {
         c.Exec(tx, """
-            INSERT INTO agents(id,name,provider_id,model,effort,model_preference,role_type,prompt,permissions_json,max_concurrency,project_id,template_id,fallbacks_json)
-            VALUES ($id,$n,$p,$m,$e,$mp,$r,$pr,$pe,$mc,$pj,$t,$fb)
-            ON CONFLICT(id) DO UPDATE SET name=$n, provider_id=$p, model=$m, effort=$e, model_preference=$mp, role_type=$r, prompt=$pr, permissions_json=$pe, max_concurrency=$mc, project_id=$pj, template_id=$t, fallbacks_json=$fb;
+            INSERT INTO agents(id,name,provider_id,model,effort,model_preference,role_type,prompt,permissions_json,max_concurrency,project_id,template_id,fallbacks_json,priority,background,enabled)
+            VALUES ($id,$n,$p,$m,$e,$mp,$r,$pr,$pe,$mc,$pj,$t,$fb,$py,$bg,$en)
+            ON CONFLICT(id) DO UPDATE SET name=$n, provider_id=$p, model=$m, effort=$e, model_preference=$mp, role_type=$r, prompt=$pr, permissions_json=$pe, max_concurrency=$mc, project_id=$pj, template_id=$t, fallbacks_json=$fb, priority=$py, background=$bg, enabled=$en;
             """, ("$id", a.Id), ("$n", a.Name), ("$p", a.ProviderId), ("$m", a.Model), ("$e", a.Effort), ("$mp", a.ModelPreference), ("$r", a.RoleType.ToString()),
-            ("$pr", a.Prompt), ("$pe", Json.To(a.Permissions)), ("$mc", a.MaxConcurrency), ("$pj", a.ProjectId), ("$t", a.TemplateId), ("$fb", Json.To(a.Fallbacks)));
+            ("$pr", a.Prompt), ("$pe", Json.To(a.Permissions)), ("$mc", a.MaxConcurrency), ("$pj", a.ProjectId), ("$t", a.TemplateId), ("$fb", Json.To(a.Fallbacks)), ("$py", a.Priority.ToString()), ("$bg", a.Background ? 1 : 0), ("$en", a.Enabled ? 1 : 0));
     });
 
     public Task DeleteAgentAsync(string id) => db.WriteAsync((c, tx) =>
@@ -173,6 +174,38 @@ public sealed class SessionStore(Database db, ISecretRedactor redactor) : ISessi
         c.Exec(tx, "INSERT INTO usage(session_id, provider_id, input_tokens, output_tokens, cached_input_tokens, cost_usd, raw_json, at) VALUES ($s,$p,$i,$o,$c,$cost,$raw,$at);",
             ("$s", sessionId), ("$p", providerId), ("$i", u.InputTokens), ("$o", u.OutputTokens), ("$c", u.CachedInputTokens), ("$cost", u.CostUsd is { } d ? (double)d : null), ("$raw", u.RawJson), ("$at", u.At.Ticks()));
     });
+
+    private const string TreeSql = """
+        SELECT * FROM sessions WHERE id=$id OR parent_session_id=$id
+            OR id IN (SELECT t.worker_session_id FROM tasks t JOIN workflows w ON w.id=t.workflow_id WHERE w.coordinator_session_id=$id);
+        """;
+
+    public Task<IReadOnlyList<AgentSessionRecord>> ListSessionTreeAsync(string id) => db.ReadAsync<IReadOnlyList<AgentSessionRecord>>(c =>
+    {
+        var tree = c.Query(null, TreeSql, Map, ("$id", id));
+        return tree.Any(s => s.Id == id) ? tree : [];
+    });
+
+    public Task<SessionDeleteResult> DeleteSessionTreeAsync(string id) => db.WriteAsync((c, tx) =>
+    {
+        var ids = c.Query(tx, TreeSql, r => r.S("id"), ("$id", id));
+        if (!ids.Contains(id)) return new SessionDeleteResult(SessionDeleteOutcome.NotFound, []);
+        const string unfinished = "t.state NOT IN ('Completed','Failed','Cancelled','Interrupted')"; // TaskStateMachine.IsTerminal
+        var open = Count(c, tx, $"SELECT COUNT(*) FROM tasks t JOIN workflows w ON w.id=t.workflow_id WHERE w.coordinator_session_id=$id AND {unfinished};", ("$id", id));
+        foreach (var s in ids) open += Count(c, tx, $"SELECT COUNT(*) FROM tasks t WHERE t.worker_session_id=$s AND {unfinished};", ("$s", s));
+        if (open > 0) return new SessionDeleteResult(SessionDeleteOutcome.UnfinishedTasks, []);
+        c.Exec(tx, "DELETE FROM workflows WHERE coordinator_session_id=$id;", ("$id", id)); // cascades to tasks, attempts, results, deliveries, user inputs
+        foreach (var s in ids)
+        {
+            c.Exec(tx, "UPDATE tasks SET worker_session_id=NULL WHERE worker_session_id=$s;", ("$s", s));
+            c.Exec(tx, "DELETE FROM events WHERE session_id=$s;", ("$s", s));
+            c.Exec(tx, "DELETE FROM approvals WHERE session_id=$s;", ("$s", s));
+            c.Exec(tx, "DELETE FROM sessions WHERE id=$s;", ("$s", s)); // cascades to messages and agent_sessions
+        }
+        return new SessionDeleteResult(SessionDeleteOutcome.Deleted, ids);
+    });
+
+    private static long Count(SqliteConnection c, SqliteTransaction tx, string sql, params (string Name, object? Value)[] ps) => Convert.ToInt64(c.Scalar(tx, sql, ps) ?? 0L);
 }
 
 public sealed class ApprovalStore(Database db) : IApprovalStore

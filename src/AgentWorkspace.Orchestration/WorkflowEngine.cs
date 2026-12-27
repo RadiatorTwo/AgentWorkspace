@@ -300,12 +300,6 @@ public sealed class WorkflowEngine : IAsyncDisposable
         if (_live.IsLive(session.Id)) return;
         var agent = await AgentOverrides.GetEffectiveAsync(_agents, session.AgentId, session.ProjectId).ConfigureAwait(false) ?? throw new ProviderException(ProviderErrorKind.Other, "The agent of this session no longer exists.");
         var project = await _projects.GetAsync(session.ProjectId).ConfigureAwait(false) ?? throw new ProviderException(ProviderErrorKind.Other, "The project of this session no longer exists.");
-        // Chat sessions run outside the scheduler's writer locks. Anything that could modify files is therefore
-        // never pre-approved here: it is downgraded to Ask so every write/command is an explicit, visible approval.
-        var gated = agent.Permissions;
-        if (gated.Write == PermissionLevel.Allow) gated = gated with { Write = PermissionLevel.Ask };
-        if (gated.Commands == PermissionLevel.Allow) gated = gated with { Commands = PermissionLevel.Ask };
-        agent = agent with { Permissions = gated };
         McpServerRef? mcp = null;
         var coordinator = session.Kind == SessionKind.Coordinator;
         if (coordinator && agent.Permissions.Delegation != PermissionLevel.Deny)

@@ -9,6 +9,13 @@ public sealed class OrchestrationOptions
 {
     public int GlobalConcurrency { get; set; } = 4;
     public int PerProviderConcurrency { get; set; } = 3;
+    /// <summary>Limits of single providers, by provider ID. A provider stands for one inference resource: every agent that uses it shares the limit.</summary>
+    public IReadOnlyDictionary<string, int> ProviderConcurrency { get; set; } = new Dictionary<string, int>();
+    /// <summary>How many tasks may run on the provider at once.</summary>
+    public int ProviderLimit(string providerId) =>
+        ProviderConcurrency.FirstOrDefault(p => string.Equals(p.Key, providerId, StringComparison.OrdinalIgnoreCase)) is { Key: not null, Value: var limit } ? Math.Max(1, limit) : PerProviderConcurrency;
+    /// <summary>complete_workflow is refused while a completed write task has not been followed by a completed review of another agent.</summary>
+    public bool RequireIndependentReview { get; set; }
     public int PerProjectConcurrency { get; set; } = 4;
     /// <summary>Parallel writers on overlapping roots, only with explicitly disjoint file scopes. Off unless the user opts in. Scopes are advisory.</summary>
     public bool AllowParallelWriters { get; set; }

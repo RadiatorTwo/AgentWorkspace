@@ -44,7 +44,12 @@ public sealed partial class ChatView : UserControl
     /// <summary>Follows new output only while the user is at the end; reading older messages is never interrupted.</summary>
     private void OnScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
-        if (e.ExtentDelta.Y != 0 && e.OffsetDelta.Y == 0) return;   // content grew; not a user scroll
+        // A jump to the end is pending: what the layout does to the offset until then is not the user scrolling.
+        // Loading a long history moves the offset into the middle in the same pass that sets the extent.
+        if (_scrollQueued) return;
+        // Content grew; not a user scroll. Only the rows on screen are measured, so the extent is an estimate that still
+        // changes after the jump to the end: follow it.
+        if (e.ExtentDelta.Y != 0 && e.OffsetDelta.Y == 0) { OnContentGrew(); return; }
         _stick = Scroll.Offset.Y >= Scroll.Extent.Height - Scroll.Viewport.Height - 48;
     }
 

@@ -33,13 +33,15 @@ public sealed class NullDialogService : IDialogService
 /// <summary>Everything a view model may use. View models orchestrate nothing themselves; they call these services.</summary>
 public sealed class AppServices(IProjectStore projects, IAgentStore agents, ISessionStore sessions, ITaskStore tasks, IApprovalStore approvals, WorkflowEngine engine,
     AgentWorkspace.Orchestration.TaskScheduler scheduler, LiveSessionManager live, OrchestrationEvents events, IProviderRegistry providers, GitReader git,
-    NotificationService notifications, SettingsService settings, IUiPump pump, AppRuntime runtime, AppLog log, ProviderLimitTracker limits)
+    NotificationService notifications, SettingsService settings, IUiPump pump, AppRuntime runtime, AppLog log, ProviderLimitTracker limits, SessionCleanup sessionCleanup, ISettingsStore settingsStore)
 {
     public IProjectStore Projects => projects; public IAgentStore Agents => agents; public ISessionStore Sessions => sessions; public ITaskStore Tasks => tasks;
     public IApprovalStore Approvals => approvals; public WorkflowEngine Engine => engine; public AgentWorkspace.Orchestration.TaskScheduler Scheduler => scheduler;
     public LiveSessionManager Live => live; public OrchestrationEvents Events => events; public IProviderRegistry Providers => providers; public GitReader Git => git;
     public NotificationService Notifications => notifications; public SettingsService Settings => settings; public IUiPump Pump => pump; public AppRuntime Runtime => runtime; public AppLog Log => log;
-    public ProviderLimitTracker Limits => limits;
+    public ProviderLimitTracker Limits => limits; public SessionCleanup SessionCleanup => sessionCleanup;
+    /// <summary>Single values outside the typed settings, such as the shared prompt.</summary>
+    public ISettingsStore SettingsStore => settingsStore;
     public IDialogService Dialogs { get; set; } = new NullDialogService();
 
     /// <summary>Runs a user-triggered action; failures become one visible notification instead of an unobserved exception.</summary>

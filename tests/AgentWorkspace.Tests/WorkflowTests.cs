@@ -112,6 +112,7 @@ public class WorkflowTests
         Assert.Equal(first["task_id"]!.GetValue<string>(), third["task_id"]!.GetValue<string>());
         // Parallel identical calls (a retried HTTP request) still create one task.
         var parallel = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => { var a = T("dev2", "burst"); a["idempotency_key"] = "k2"; return h.CallAsync(token, "delegate_task", a); }));
+        Assert.All(parallel, p => Assert.False(p["__isError"]!.GetValue<bool>(), p.ToJsonString()));
         Assert.Single(parallel.Select(p => p["task_id"]!.GetValue<string>()).Distinct());
         Assert.Equal(2, (await h.Tasks.ListTasksAsync(wf.Id)).Count);
         release.SetResult();
@@ -285,23 +286,23 @@ public class WorkflowTests
     }
 
     [Fact]
-    public async Task Chat_sessions_never_get_pre_approved_writes_while_scheduled_tasks_keep_the_agent_policy()
+    public async Task Chat_sessions_and_scheduled_tasks_both_run_with_the_agent_policy()
     {
         await using var h = await TestHost.StartAsync();
         var dev = (await h.Services.GetRequiredService<IAgentStore>().GetAgentAsync("dev"))!;
         Assert.Equal(PermissionLevel.Allow, dev.Permissions.Write);
         Assert.Equal(PermissionLevel.Allow, dev.Permissions.Commands);
 
-        // direct chat: runs outside the scheduler's writer lock -> every write/command must be an explicit approval
+        // direct chat: runs outside the scheduler's writer lock, with the levels the user set for the agent
         var chat = await h.Engine.CreateSessionAsync(h.Project, dev, SessionKind.Direct);
         h.Engine.SendUserMessage(chat.Id, "hello");
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (h.Worker.Sessions.IsEmpty && sw.ElapsedMilliseconds < 10000) await Task.Delay(20);
         var direct = Assert.Single(h.Worker.Sessions);
-        Assert.Equal(PermissionLevel.Ask, direct.Options.Permissions.Write);
-        Assert.Equal(PermissionLevel.Ask, direct.Options.Permissions.Commands);
+        Assert.Equal(PermissionLevel.Allow, direct.Options.Permissions.Write);
+        Assert.Equal(PermissionLevel.Allow, direct.Options.Permissions.Commands);
 
-        // the same agent as a scheduled write task holds the writer lock and keeps its configured policy
+        // the same agent as a scheduled write task holds the writer lock and has the same policy
         var (_, _, token) = await h.OpenCoordinatorAsync();
         var r = await h.CallAsync(token, "delegate_task", T("dev", "w", "write"));
         var id = r["task_id"]!.GetValue<string>();
@@ -310,5 +311,21 @@ public class WorkflowTests
         var worker = h.Worker.Sessions.Single(x => x != direct);
         Assert.Equal(PermissionLevel.Allow, worker.Options.Permissions.Write);
         Assert.Equal(PermissionLevel.Allow, worker.Options.Permissions.Commands);
+    }
+
+    [Theory]
+    [InlineData(PermissionLevel.Allow, PermissionLevel.Allow, PermissionLevel.Deny, "Git commit is allowed for you, git push is not allowed. Commit or push when the task asks for it.")]
+    [InlineData(PermissionLevel.Ask, PermissionLevel.Allow, PermissionLevel.Allow, "Git commit is allowed once the user approves the command for you, git push is allowed once the user approves the command. Commit or push when the task asks for it.")]
+    [InlineData(PermissionLevel.Deny, PermissionLevel.Allow, PermissionLevel.Allow, "Do not commit or push.")]   // a commit is a command
+    [InlineData(PermissionLevel.Allow, PermissionLevel.Deny, PermissionLevel.Deny, "Do not commit or push.")]
+    public void The_git_rule_of_a_role_prompt_follows_the_agent_policy(PermissionLevel commands, PermissionLevel commit, PermissionLevel push, string expected)
+    {
+        var policy = PermissionPolicy.ReadOnly with { Commands = commands, GitCommit = commit, GitPush = push };
+        Assert.Equal(expected, Prompts.GitRule(policy, coordinator: false));
+        var agent = new AgentDefinition { Id = "a", Name = "A", ProviderId = "mock", Permissions = policy };
+        var prompt = Prompts.RolePrompt(agent, new Project { Id = "p", Name = "P", PrimaryDirectory = "C:/p" }, coordinator: false);
+        Assert.Contains("- " + expected, prompt);
+        Assert.Equal(expected == "Do not commit or push.", prompt.Contains("Do not commit or push"));
+        Assert.EndsWith("Whether a worker may is set by that worker's permissions.", Prompts.GitRule(policy, coordinator: true));
     }
 }

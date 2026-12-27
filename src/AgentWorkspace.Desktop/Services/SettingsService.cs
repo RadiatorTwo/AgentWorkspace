@@ -38,7 +38,11 @@ public sealed record AppSettings
     public int GlobalConcurrency { get; init; } = 4;
     public int PerProviderConcurrency { get; init; } = 3;
     public int PerProjectConcurrency { get; init; } = 4;
+    /// <summary>Limits the user set for single providers, by provider ID. Without an entry, OpenCode and each custom endpoint run one task at a time, every other provider <see cref="PerProviderConcurrency"/>.</summary>
+    public IReadOnlyDictionary<string, int> ProviderConcurrency { get; init; } = new Dictionary<string, int>();
     public bool AllowParallelWriters { get; init; }
+    /// <summary>A workflow cannot be completed while a completed write task has no later completed review by another agent.</summary>
+    public bool RequireIndependentReview { get; init; } = true;
     public WorkflowBudget Budget { get; init; } = new();
     public string Theme { get; init; } = "Dark";
     public bool ToastsEnabled { get; init; } = true;
@@ -98,6 +102,8 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
         GlobalConcurrency = Math.Clamp(s.GlobalConcurrency, 1, 32),
         PerProviderConcurrency = Math.Clamp(s.PerProviderConcurrency, 1, 32),
         PerProjectConcurrency = Math.Clamp(s.PerProjectConcurrency, 1, 32),
+        ProviderConcurrency = (s.ProviderConcurrency ?? new Dictionary<string, int>()).Where(p => !string.IsNullOrWhiteSpace(p.Key))
+            .GroupBy(p => p.Key.Trim(), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => Math.Clamp(g.Last().Value, 1, 32), StringComparer.OrdinalIgnoreCase),
         ToastSeconds = Math.Clamp(s.ToastSeconds, 2, 120),
         Theme = s.Theme is "Light" or "Dark" or "System" ? s.Theme : "Dark",
         Budget = (s.Budget ?? new WorkflowBudget()) with
@@ -168,9 +174,26 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
         codex.ExecutablePath = s.CodexPath; codex.DisableUserMcpServers = s.CodexDisableUserMcpServers;
         orchestration.GlobalConcurrency = s.GlobalConcurrency; orchestration.PerProviderConcurrency = s.PerProviderConcurrency; orchestration.PerProjectConcurrency = s.PerProjectConcurrency;
         orchestration.AllowParallelWriters = s.AllowParallelWriters; orchestration.DefaultBudget = s.Budget;
+        orchestration.RequireIndependentReview = s.RequireIndependentReview;
+        orchestration.ProviderConcurrency = EffectiveProviderConcurrency(s);
         notifications.ToastsEnabled = s.ToastsEnabled; notifications.ToastSeconds = s.ToastSeconds; notifications.ToastMinSeverity = s.ToastMinSeverity;
         if (providersChanged) live.InvalidateModelCache();
         ApplyOpenCode(s);
+    }
+
+    /// <summary>One task at a time on a local inference server.</summary>
+    public const int LocalInferenceConcurrency = 1;
+
+    /// <summary>
+    /// The limit of each provider that has one of its own. OpenCode and the custom endpoints each stand for one inference server, which every agent
+    /// that uses them shares: without a value from the user they run one task at a time.
+    /// </summary>
+    public static IReadOnlyDictionary<string, int> EffectiveProviderConcurrency(AppSettings s)
+    {
+        var limits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [OpenCodeProvider.ProviderId] = LocalInferenceConcurrency };
+        foreach (var e in s.CustomEndpoints) limits[e.Id] = LocalInferenceConcurrency;
+        foreach (var (id, limit) in s.ProviderConcurrency) limits[id] = limit;
+        return limits;
     }
 
     private void ApplyOpenCode(AppSettings s)

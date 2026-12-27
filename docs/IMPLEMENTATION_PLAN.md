@@ -52,7 +52,7 @@ tests are skipped with the message "NOT VERIFIED". `AW_SCREENSHOT_DIR` selects w
 ### 4. Roles and teams
 - [x] Agent templates, project overrides, duplication, teams with exactly one coordinator, validation against discovered models/efforts and effective policy — `DesktopTests.Settings_validate_roles_…`
 - [x] Import/export of roles and teams with validation and ID remapping; session export (Markdown/JSON) — same test, `DesktopServiceTests.Session_export_…`
-- [x] Default "Recomp Development" team as specified — `CoreTests.Default_team_matches_the_specification`
+- [x] Default "Static Recompilation Team" (nine agents, versioned templates, reset, shared prompt, shared provider limit, background and exclusive tasks, review before completion) — `CoreTests.Default_team_matches_the_specification`, `DefaultAgentTests`, `DesktopTests.Settings_edit_scheduling_reset_built_in_agents_and_keep_the_shared_prompt_apart`
 - [~] File pickers for import/export and the clipboard are wired but only exercised through the view-model layer (see NOT VERIFIED).
 
 ### 5. Delegation vertical slice
@@ -118,7 +118,7 @@ tests are skipped with the message "NOT VERIFIED". `AW_SCREENSHOT_DIR` selects w
 ## Known limitations
 
 * The `Review` task state exists in the state machine but reviews are modelled as separate review tasks; the state is currently unused.
-* Direct chats with an agent are not scheduled tasks; they are approval-gated instead of lock-protected.
+* Direct chats with an agent are not scheduled tasks; they are not lock-protected and run with the agent's policy.
 * After reloading a chat, tool output is restored from the stored events, bounded in length.
 * The backend observes changed files only in Git repositories; elsewhere only worker claims are available and are labelled as such.
 * Verification results are worker claims; the backend does not run builds or tests itself.

@@ -219,6 +219,7 @@ public sealed class OpenCodeSession : IAgentSession
     {
         CancelPending(pendingReason);
         if (_turn == null) return;
+        foreach (var e in _state.TakeThought()) Emit(e);
         Emit(new ProviderError(kind, message));
         Emit(new TurnCompleted(_state.InterruptRequested && kind != ProviderErrorKind.PolicyUnenforceable ? TurnOutcome.Interrupted : TurnOutcome.Failed, _state.LastAgentMessage, message));
         _turn = null;
