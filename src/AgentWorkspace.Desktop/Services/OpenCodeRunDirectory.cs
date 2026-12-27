@@ -1,0 +1,54 @@
+namespace AgentWorkspace.Desktop.Services;
+
+/// <summary>
+/// The directory for the OpenCode configs of this app instance: <c>run-&lt;guid&gt;</c> with a <c>lock</c> file that stays open while the instance runs.
+/// Creating it also removes the directories of instances that ended without cleaning up. Nothing else in the parent is touched:
+/// the data directory is configurable, so the parent may be OpenCode's own directory.
+/// </summary>
+public sealed class OpenCodeRunDirectory : IDisposable
+{
+    private const string LockName = "lock";
+    private readonly FileStream? _lock;
+
+    public OpenCodeRunDirectory(string parent)
+    {
+        Path = System.IO.Path.Combine(parent, "run-" + Guid.NewGuid().ToString("N"));
+        BestEffort(() =>
+        {
+            if (!Directory.Exists(parent)) return;
+            foreach (var other in Directory.GetDirectories(parent, "run-*")) BestEffort(() => DeleteUnused(other));
+        });
+        FileStream? held = null;
+        // On failure the app still starts; the OpenCode provider reports the error when it writes a config.
+        BestEffort(() =>
+        {
+            Directory.CreateDirectory(Path);
+            held = new FileStream(System.IO.Path.Combine(Path, LockName), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        });
+        _lock = held;
+    }
+
+    public string Path { get; }
+
+    /// <summary>Throws an <see cref="IOException"/> while another instance holds the lock.</summary>
+    private static void DeleteUnused(string directory)
+    {
+        var file = System.IO.Path.Combine(directory, LockName);
+        // Opened first: outside Windows a file can be deleted although another process holds it.
+        if (File.Exists(file)) new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose).Dispose();
+        Directory.Delete(directory, recursive: true);
+    }
+
+    public void Dispose()
+    {
+        _lock?.Dispose();
+        BestEffort(() => { if (Directory.Exists(Path)) Directory.Delete(Path, recursive: true); });
+    }
+
+    private static void BestEffort(Action action)
+    {
+        try { action(); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}

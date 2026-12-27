@@ -168,10 +168,11 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
     private IAgentProvider CreateProvider(CustomEndpointSettings e)
     {
         var key = e.ProtectedApiKey.Length == 0 ? "" : protector.Unprotect(e.ProtectedApiKey);
-        var provider = new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, key ?? "", e.Models));
-        if (key == null) return new UnusableEndpointProvider(provider, openCode, "Stored key unreadable. Enter it again in Settings.");
-        if (e.ProtectedApiKey.Length > 0 && key.Length < SecretRedactor.MinimumLength)
-            return new UnusableEndpointProvider(provider, openCode, $"API key too short to be protected in logs (minimum {SecretRedactor.MinimumLength} characters). Enter a longer key in Settings.");
-        return provider;
+        var problem = key == null ? "Stored key unreadable. Enter it again in Settings."
+            : e.ProtectedApiKey.Length > 0 && key.Length < SecretRedactor.MinimumLength
+                ? $"API key too short to be protected in logs (minimum {SecretRedactor.MinimumLength} characters). Enter a longer key in Settings." : null;
+        // A refused key is not handed on.
+        var provider = new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, problem == null ? key! : "", e.Models));
+        return problem == null ? provider : new UnusableEndpointProvider(provider, openCode, problem);
     }
 }

@@ -248,15 +248,61 @@ public class CustomEndpointTests
     }
 
     [Fact]
-    public async Task Startup_deletes_leftover_config_files()
+    public async Task Startup_removes_only_config_directories_no_instance_uses()
     {
         var data = TestHost.NewDir("leftover");
-        var leftover = Path.Combine(Directory.CreateDirectory(Path.Combine(data, "opencode")).FullName, "s-1.json");
-        await File.WriteAllTextAsync(leftover, "{}", TestContext.Current.CancellationToken);
+        string Write(params string[] path)
+        {
+            var file = Path.Combine([data, "opencode", .. path]);
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "{}");
+            return file;
+        }
+        var foreign = new[] { Write("opencode.json"), Write("skills", "a.md") };
+        var stale = Write("run-old", "s-1.json"); Write("run-old", "lock");
+        var unlocked = Write("run-no-lock", "s-1.json");
+        var live = Write("run-live", "s-1.json");
+        using var held = new FileStream(Write("run-live", "lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
 
         await using var sp = AppHost.Build(data, new ManualUiPump());
+        var own = ConfigDirectory(sp);
 
-        Assert.False(File.Exists(leftover));
-        Assert.Equal(Path.Combine(data, "opencode"), sp.GetRequiredService<OpenCodeProviderOptions>().ConfigDirectory);
+        Assert.All(foreign, f => Assert.True(File.Exists(f), f));
+        Assert.True(File.Exists(live));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(stale)));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(unlocked)));
+        Assert.True(Directory.Exists(own));
+        Assert.Equal(Path.Combine(data, "opencode"), Path.GetDirectoryName(own));
     }
+
+    [Fact]
+    public async Task Each_running_app_has_its_own_config_directory_until_it_closes()
+    {
+        var data = TestHost.NewDir("instances");
+        string first, second;
+        await using (var a = AppHost.Build(data, new ManualUiPump()))
+        {
+            first = ConfigDirectory(a);
+            await using (var b = AppHost.Build(data, new ManualUiPump()))
+            {
+                second = ConfigDirectory(b);
+                Assert.NotEqual(first, second);
+                Assert.True(Directory.Exists(first)); Assert.True(Directory.Exists(second));
+            }
+            Assert.False(Directory.Exists(second)); Assert.True(Directory.Exists(first));
+        }
+        Assert.False(Directory.Exists(first));
+    }
+
+    [Fact]
+    public async Task Startup_survives_a_config_directory_that_cannot_be_created()
+    {
+        var data = TestHost.NewDir("blocked");
+        await File.WriteAllTextAsync(Path.Combine(data, "opencode"), "a file where the directory belongs", TestContext.Current.CancellationToken);
+        await using var sp = AppHost.Build(data, new ManualUiPump());
+        Assert.False(Directory.Exists(ConfigDirectory(sp)));
+        Assert.NotNull(sp.GetRequiredService<ProviderRegistry>().Find("opencode"));
+    }
+
+    private static string ConfigDirectory(IServiceProvider sp) => sp.GetRequiredService<OpenCodeProviderOptions>().ConfigDirectory;
 }

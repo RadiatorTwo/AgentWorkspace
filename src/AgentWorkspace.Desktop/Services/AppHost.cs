@@ -122,9 +122,8 @@ public static class AppHost
         s.AddSingleton(pump);
         s.AddSingleton(new ClaudeProviderOptions());
         s.AddSingleton(new CodexProviderOptions());
-        var openCode = new OpenCodeProviderOptions { ConfigDirectory = Path.Combine(dataDirectory, "opencode") };
-        DeleteLeftoverConfigs(openCode.ConfigDirectory);
-        s.AddSingleton(openCode);
+        s.AddSingleton(_ => new OpenCodeRunDirectory(Path.Combine(dataDirectory, "opencode")));
+        s.AddSingleton(sp => new OpenCodeProviderOptions { ConfigDirectory = sp.GetRequiredService<OpenCodeRunDirectory>().Path });
         s.AddSingleton<ISecretProtector, DpapiSecretProtector>();
         s.AddSingleton<IAgentProvider>(sp => new ClaudeProvider(sp.GetRequiredService<ClaudeProviderOptions>(), sp.GetRequiredService<ISecretRedactor>()));
         s.AddSingleton<IAgentProvider>(sp => new CodexProvider(sp.GetRequiredService<CodexProviderOptions>(), sp.GetRequiredService<ISecretRedactor>()));
@@ -140,17 +139,5 @@ public static class AppHost
         s.AddSingleton<MainViewModel>();
         configure?.Invoke(s);
         return s.BuildServiceProvider();
-    }
-
-    /// <summary>Each OpenCode process deletes its own config file; files of a crashed run stay behind.</summary>
-    private static void DeleteLeftoverConfigs(string directory)
-    {
-        if (!Directory.Exists(directory)) return;
-        foreach (var file in Directory.EnumerateFiles(directory))
-        {
-            try { File.Delete(file); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
     }
 }
