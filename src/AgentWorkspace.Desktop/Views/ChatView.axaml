@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:AgentWorkspace.Desktop.ViewModels"
+             xmlns:v="using:AgentWorkspace.Desktop.Views"
              xmlns:md="using:AgentWorkspace.Desktop.Markdown"
              x:Class="AgentWorkspace.Desktop.Views.ChatView"
              x:DataType="vm:ChatViewModel">
@@ -35,7 +36,7 @@
       <ItemsControl ItemsSource="{Binding Items}" Margin="10,8,14,8">
         <ItemsControl.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel />
+            <v:ChatItemsPanel />
           </ItemsPanelTemplate>
         </ItemsControl.ItemsPanel>
         <ItemsControl.DataTemplates>
