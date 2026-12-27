@@ -13,6 +13,7 @@ using AgentWorkspace.Desktop.Markdown;
 using AgentWorkspace.Desktop.Services;
 using AgentWorkspace.Desktop.ViewModels;
 using AgentWorkspace.Desktop.Views;
+using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Orchestration;
 using AgentWorkspace.Tests.Support;
 using Avalonia;
@@ -99,17 +100,18 @@ public class DesktopTests(HeadlessFixture ui)
         }
     }
 
-    private static Task<Shell> StartAsync(bool show = true, params MockProvider[] extraProviders) => StartAsync(show, new FakeProtector(), extraProviders);
+    private static Task<Shell> StartAsync(bool show = true, params MockProvider[] extraProviders) => StartAsync(show, _ => { }, extraProviders);
 
-    private static async Task<Shell> StartAsync(bool show, ISecretProtector protector, params MockProvider[] extraProviders)
+    private static async Task<Shell> StartAsync(bool show, Action<IServiceCollection> configure, params MockProvider[] extraProviders)
     {
         var claude = new MockProvider("claude"); var codex = new MockProvider("codex");
         var sp = AppHost.Build(TestHost.NewDir("desktop-data"), new AvaloniaUiPump(), s =>
         {
             s.RemoveAll<IAgentProvider>();
-            s.AddSingleton(protector);
+            s.AddSingleton<ISecretProtector>(new FakeProtector());
             s.AddSingleton<IAgentProvider>(claude); s.AddSingleton<IAgentProvider>(codex);
             foreach (var extra in extraProviders) s.AddSingleton<IAgentProvider>(extra);
+            configure(s);
         });
         var vm = sp.GetRequiredService<MainViewModel>();
         var window = new MainWindow { DataContext = vm, Width = 1500, Height = 900 };
@@ -838,12 +840,166 @@ public class DesktopTests(HeadlessFixture ui)
     [Fact]
     public Task Key_is_refused_where_it_cannot_be_encrypted() => ui.Run(async () =>
     {
-        await using var shell = await StartAsync(show: false, new FakeProtector(supported: false));
+        await using var shell = await StartAsync(show: false, s => s.AddSingleton<ISecretProtector>(new FakeProtector(supported: false)));
         using var settings = await OpenSettingsAsync(shell);
         AddEndpoint(settings);
         await settings.SaveSettingsCommand.ExecuteAsync(null);
         Assert.Equal("API keys can only be stored on Windows.", settings.Message);
         Assert.Empty(shell.S.Settings.Current.CustomEndpoints);
+
+        var (enabled, explained) = RenderKeyBox(settings);
+        Assert.False(enabled);
+        Assert.True(explained);
+    });
+
+    [Fact]
+    public Task Key_box_is_enabled_where_keys_can_be_encrypted() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        AddEndpoint(settings);
+        var (enabled, explained) = RenderKeyBox(settings);
+        Assert.True(enabled);
+        Assert.False(explained);
+    });
+
+    /// <summary>Whether the key box of the only endpoint is enabled in a rendered window, and whether the explanation for a disabled box is visible in the card.</summary>
+    private static (bool Enabled, bool Explained) RenderKeyBox(SettingsViewModel settings)
+    {
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var enabled = Assert.Single(window.GetVisualDescendants().OfType<TextBox>(), b => b.PasswordChar != default).IsEffectivelyEnabled;
+        var explained = window.GetVisualDescendants().OfType<TextBlock>().Any(t => t is not SelectableTextBlock && t.IsEffectivelyVisible && t.Text == "API keys can only be stored on Windows.");
+        HeadlessFixture.Shot(window, "settings-key-" + (enabled ? "enabled" : "disabled"));
+        window.Close();
+        return (enabled, explained);
+    }
+
+    [Fact]
+    public Task Replacing_an_endpoint_by_one_of_the_same_name_keeps_the_provider_list_exact() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        var (settings, agent) = await OpenAgentEditorAsync(shell, new AgentFallback("codex"));
+        settings.OpenCodePath = "no-such-opencode";
+        AddEndpoint(settings, "A"); AddEndpoint(settings, "B");
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        window.GetVisualDescendants().OfType<TabControl>().First().SelectedIndex = 1;
+        Dispatcher.UIThread.RunJobs();
+        agent.ProviderId = "custom_b"; agent.Fallbacks[0].ProviderId = "custom_a";
+        agent.IsDirty = false;
+        Dispatcher.UIThread.RunJobs();
+
+        await settings.RemoveEndpointCommand.ExecuteAsync(settings.Endpoints[0]);
+        AddEndpoint(settings, "A");
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(["claude", "codex", "custom_b", "custom_a"], shell.S.Providers.All.Select(p => p.Id));
+        Assert.Equal(shell.S.Providers.All.Select(p => p.Id), settings.ProviderIds);
+        Assert.Equal(shell.S.Providers.All, settings.Providers.Select(p => p.Provider));
+        Assert.Equal(("custom_b", "custom_a"), (agent.ProviderId, agent.Fallbacks[0].ProviderId));
+        var selected = window.GetVisualDescendants().OfType<ComboBox>().Where(c => c.IsEffectivelyVisible).Select(c => c.SelectedItem as string).ToList();
+        Assert.Contains("custom_b", selected); Assert.Contains("custom_a", selected);
+        Assert.False(agent.IsDirty);
+        window.Close();
+    });
+
+    /// <summary>An OpenCode whose session offers the given models, whatever the config says. Keeps the config each process was started with.</summary>
+    private sealed class FakeOpenCode(params string[] models)
+    {
+        public List<string> Configs { get; } = [];
+
+        public ILineTransport Start(ProcessHostOptions o)
+        {
+            Configs.Add(File.ReadAllText(o.Environment["OPENCODE_CONFIG"]!));
+            return new FakeTransport
+            {
+                OnWrite = (line, t) =>
+                {
+                    var m = JsonNode.Parse(line)!;
+                    if (m["id"] == null) return;
+                    var options = new JsonArray([.. models.Select(v => new JsonObject { ["value"] = v, ["name"] = v })]);
+                    var result = m["method"]!.GetValue<string>() == "session/new"
+                        ? new JsonObject { ["sessionId"] = "ses_1", ["configOptions"] = new JsonArray(new JsonObject { ["id"] = "model", ["type"] = "select", ["currentValue"] = models.FirstOrDefault() ?? "", ["options"] = options }) }
+                        : new JsonObject();
+                    t.Out(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = m["id"]!.DeepClone(), ["result"] = result }.ToJsonString());
+                },
+            };
+        }
+    }
+
+    [Theory]
+    [InlineData(true, "typed-1, typed-2", "2 models", false)]
+    [InlineData(false, "", "No models from http://127.0.0.1:1/v1. Check the URL and the API key.", true)]
+    [InlineData(false, "typed-1, typed-2, typed-3", "Server did not list models: No models from http://127.0.0.1:1/v1. Check the URL and the API key. The 3 typed models are used unverified.", true)]
+    public Task Test_asks_the_server_and_not_the_typed_models(bool listed, string typed, string result, bool failed) => ui.Run(async () =>
+    {
+        var openCode = listed ? new FakeOpenCode("custom_magnitude/a", "custom_magnitude/b", "ollama/c") : new FakeOpenCode("ollama/c");
+        await using var shell = await StartAsync(show: false, s => s.AddSingleton<LineTransportFactory>(openCode.Start));
+        using var settings = await OpenSettingsAsync(shell);
+        settings.OpenCodePath = "dotnet";                                  // on every PATH; only its --version is really run
+        var row = AddEndpoint(settings);
+        row.ModelsText = typed;
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+
+        Assert.Equal((result, failed), (row.TestResult, row.TestFailed));
+        var endpoint = JsonNode.Parse(Assert.Single(openCode.Configs))!["providers"]!["custom_magnitude"]!.AsObject();
+        Assert.Equal("http://127.0.0.1:1/v1", endpoint["settings"]!["baseURL"]!.GetValue<string>());
+        Assert.False(endpoint.ContainsKey("models"));
+        Assert.Equal(typed, row.ModelsText);
+
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var shown = Assert.Single(window.GetVisualDescendants().OfType<SelectableTextBlock>(), t => t.Text == result);
+        Assert.Equal(failed, shown.Classes.Contains("error"));
+        var problemColor = window.GetVisualDescendants().OfType<TextBlock>().First(t => t is not SelectableTextBlock && t.Classes.Contains("error")).Foreground;
+        Assert.Equal(failed, Equals(problemColor, shown.Foreground));
+        window.Close();
+    });
+
+    [Fact]
+    public Task Test_uses_the_entered_opencode_path() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        var row = AddEndpoint(settings);
+        row.ModelsText = "typed";
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+
+        settings.OpenCodePath = "entered-opencode";
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+        Assert.Equal("Executable not found: entered-opencode", row.TestResult); // the server was not asked, so nothing is said about it
+        Assert.True(row.TestFailed);
+        settings.OpenCodePath = " ";
+        Assert.Equal("", row.TestResult);
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+        Assert.Equal("Executable not found: no-such-opencode", row.TestResult);
+        Assert.Equal("no-such-opencode", shell.S.Settings.Current.OpenCodePath);
+    });
+
+    [Fact]
+    public Task Provider_card_of_a_custom_endpoint_has_no_login_line() => ui.Run(async () =>
+    {
+        MockProvider box = new("custom_box");
+        await using var shell = await StartAsync(show: false, box);
+        using var settings = await OpenSettingsAsync(shell);
+        var card = settings.Providers.First(p => p.Provider.Id == "custom_box");
+        Assert.Equal("mock\nVersion: 1.0", card.Status);
+        Assert.True(card.IsOk);
+        Assert.Contains("Login: ", settings.Providers.First(p => p.Provider.Id == "codex").Status);
+
+        foreach (bool? authenticated in new bool?[] { false, null })
+        {
+            box.Status = new(true, "x", "1.0", authenticated, null, "No models from http://box/v1.");
+            await settings.RefreshProvidersAsync();
+            await HeadlessFixture.Until(() => !settings.IsLoadingProviders, what: "refresh");
+            Assert.Equal("x\nVersion: 1.0\nNot available — No models from http://box/v1.", card.Status);
+            Assert.False(card.IsOk);
+        }
     });
 
     [Fact]
@@ -948,17 +1104,21 @@ public class DesktopTests(HeadlessFixture ui)
     public Task Provider_warnings_fit_custom_endpoints_and_an_unused_opencode() => ui.Run(async () =>
     {
         MockProvider endpoint = new("custom_box") { Status = new(true, "x", null, false, null, "No models from http://box/v1.") };
+        MockProvider crashed = new("custom_crashed") { Status = new(true, "x", null, null, null, "OpenCode did not answer 'session/new' within 60s.") };
         MockProvider openCode = new("opencode") { Status = new(false, null, null, null, null, "Executable not found: opencode") };
-        await using var shell = await StartAsync(show: false, endpoint, openCode);
+        await using var shell = await StartAsync(show: false, endpoint, crashed, openCode);
         await HeadlessFixture.Until(() => shell.Vm.ProviderStatus.Contains("Mock opencode: not found"), what: "provider check");
-        await HeadlessFixture.Until(() => Notes("custom_box").Count > 0, what: "endpoint warning");
-        Assert.Equal("No models from http://box/v1.", Assert.Single(Notes("custom_box")).Detail);
-        Assert.Empty(Notes("opencode"));
+        Assert.Contains("Mock custom_box: not available", shell.Vm.ProviderStatus);
+        Assert.Contains("Mock custom_crashed: not available", shell.Vm.ProviderStatus);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Empty(shell.S.Notifications.Center);                        // no endpoint is configured and no agent uses one
 
         shell.Codex.Status = new(true, "x", "1", false, null, "No login.");
         await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_oc", Name = "Uses it", ProviderId = "claude", Fallbacks = [new("opencode")] });
         await shell.Vm.RefreshProvidersAsync();
-        await HeadlessFixture.Until(() => Notes("opencode").Count == 1 && Notes("codex").Count == 1, what: "warnings");
+        await HeadlessFixture.Until(() => Notes("opencode").Count == 1 && Notes("codex").Count == 1 && Notes("custom_box").Count == 1 && Notes("custom_crashed").Count == 1, what: "warnings");
+        Assert.Equal("No models from http://box/v1.", Notes("custom_box")[0].Detail);
+        Assert.Equal("OpenCode did not answer 'session/new' within 60s.", Notes("custom_crashed")[0].Detail);
         Assert.Contains("Log in with the provider's own CLI", Notes("codex")[0].Detail);
 
         List<NotificationItem> Notes(string source) => shell.S.Notifications.Center.Where(n => n.Source == source).ToList();

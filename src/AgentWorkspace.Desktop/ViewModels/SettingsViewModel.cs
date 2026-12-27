@@ -57,6 +57,7 @@ public sealed partial class CustomEndpointRow : ObservableObject
     [ObservableProperty] private bool _enabled = true;
     [ObservableProperty] private string _problem = "";
     [ObservableProperty] private string _testResult = "";
+    [ObservableProperty] private bool _testFailed;
     public string KeyState => EnteredKey.Length > 0 ? "will be replaced on save" : HasStoredKey ? "stored" : "not set";
 
     partial void OnNameChanged(string value) => Problem = "";
@@ -64,6 +65,7 @@ public sealed partial class CustomEndpointRow : ObservableObject
     partial void OnNewApiKeyChanged(string value) => ConnectionChanged();
     partial void OnModelsTextChanged(string value) => TestResult = "";
     private void ConnectionChanged() { Problem = ""; TestResult = ""; }
+    internal void ShowTestResult(string text, bool failed) { TestFailed = failed; TestResult = text; }
 
     /// <summary>What prevents a connection with the entered values; null when nothing does.</summary>
     internal string? ConnectionProblem() => SettingsService.BaseUrlProblem(BaseUrl)
@@ -78,7 +80,7 @@ public sealed partial class CustomEndpointRow : ObservableObject
     internal CustomEndpointSettings ToSettings(string id) => new()
     {
         Id = id, Name = (Name ?? "").Trim(), BaseUrl = BaseUrl.Trim().TrimEnd('/'), ProtectedApiKey = ProtectedApiKey, Enabled = Enabled,
-        Models = (ModelsText ?? "").Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+        Models = (ModelsText ?? "").Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.Ordinal).ToList(),
     };
 
     internal void Saved(CustomEndpointSettings e)
@@ -332,7 +334,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     /// <summary>Raised on the thread that saved the settings.</summary>
     private void OnProvidersChanged() => _s.Pump.Post(() => { if (!_closed.IsCancellationRequested) SyncProviders(); });
 
-    /// <summary>Brings the cards and IDs in line with the registry. What did not change stays in place, so ComboBoxes keep their selection.</summary>
+    /// <summary>Brings the cards and IDs in line with the registry. What is still there keeps its item.</summary>
     private void SyncProviders()
     {
         var all = _s.Providers.All;
@@ -342,21 +344,28 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         Sync(ProviderIds, all.Select(p => p.Id).ToList(), id => id, id => id);
         foreach (var gone in _models.Keys.Except(ProviderIds).ToList()) _models.Remove(gone);
         RefreshAgentOptions();
-        var added = ProviderIds.Except(before).ToList();
+        if (before.SequenceEqual(ProviderIds)) return;
+        // A ComboBox loses its selection when the selected ID was added again or moved.
         foreach (var a in Agents)
         {
-            if (added.Contains(a.ProviderId)) a.ShowProvider();
-            foreach (var f in a.Fallbacks.Where(f => added.Contains(f.ProviderId))) f.ShowProvider();
+            a.ShowProvider();
+            foreach (var f in a.Fallbacks) f.ShowProvider();
         }
     }
 
+    /// <summary>Makes <paramref name="items"/> match <paramref name="sources"/> one to one, in the same order.</summary>
     private static void Sync<TItem, TSource>(ObservableCollection<TItem> items, IReadOnlyList<TSource> sources, Func<TItem, TSource> sourceOf, Func<TSource, TItem> create)
     {
         for (var i = items.Count - 1; i >= 0; i--)
             if (!sources.Contains(sourceOf(items[i]))) items.RemoveAt(i);
-        // Custom endpoints keep their order, so everything still missing belongs at its own index.
         for (var i = 0; i < sources.Count; i++)
-            if (i >= items.Count || !EqualityComparer<TSource>.Default.Equals(sourceOf(items[i]), sources[i])) items.Insert(i, create(sources[i]));
+        {
+            var from = i;
+            while (from < items.Count && !EqualityComparer<TSource>.Default.Equals(sourceOf(items[from]), sources[i])) from++;
+            if (from == items.Count) items.Insert(i, create(sources[i]));
+            else if (from != i) items.Move(from, i);
+        }
+        while (items.Count > sources.Count) items.RemoveAt(items.Count - 1);
     }
 
     private void RefreshAgentOptions()
@@ -378,6 +387,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     public ObservableCollection<TeamEditorItem> Teams { get; } = [];
     public ObservableCollection<string> ProviderIds { get; } = [];
     public ObservableCollection<CustomEndpointRow> Endpoints { get; } = [];
+    public const string KeysNotSupported = "API keys can only be stored on Windows.";
+    public bool CanStoreKeys => _s.Settings.CanStoreKeys;
     public static IReadOnlyList<string> Themes { get; } = ["Dark", "Light", "System"];
     public static IReadOnlyList<NotificationSeverity> Severities { get; } = Enum.GetValues<NotificationSeverity>();
     public string? ProjectName { get; }
@@ -458,8 +469,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             try
             {
                 var st = await info.Provider.GetStatusAsync(CancellationToken.None);
-                ok = st.ExecutableFound && st.Authenticated != false;
+                var custom = SettingsService.IsCustomEndpoint(info.Provider.Id);
+                ok = st.ExecutableFound && st.Authenticated != false && !(custom && st.Error != null);
                 status = !st.ExecutableFound ? "Executable not found. " + st.Error
+                    : custom ? $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}{(ok ? "" : "\nNot available — " + st.Error)}"
                     : $"{st.ExecutablePath}\nVersion: {st.Version ?? "unknown"}\nLogin: {(st.Authenticated == true ? st.AuthDescription ?? "authenticated" : st.Authenticated == false ? "NOT logged in — " + st.Error : "not verified")}";
                 if (ok) models = await info.Provider.ListModelsAsync(CancellationToken.None);
             }
@@ -610,7 +623,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         var invalid = Endpoints.Where(e => !e.Validate()).ToList();
         if (invalid.Count > 0) return "Not saved: " + string.Join("\n", invalid.Select(e => $"{(string.IsNullOrWhiteSpace(e.Name) ? "Custom endpoint" : e.Name.Trim())}: {e.Problem}"));
-        return !_s.Settings.CanStoreKeys && Endpoints.Any(e => e.EnteredKey.Length > 0) ? "API keys can only be stored on Windows." : null;
+        return !CanStoreKeys && Endpoints.Any(e => e.EnteredKey.Length > 0) ? KeysNotSupported : null;
     }
 
     private List<(CustomEndpointRow Row, CustomEndpointSettings Settings)> CollectEndpoints()
@@ -649,23 +662,32 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         bool Uses(string providerId) => string.Equals(providerId, row.Id, StringComparison.OrdinalIgnoreCase);
     });
 
+    /// <summary>A result describes only the path it was made with.</summary>
+    partial void OnOpenCodePathChanged(string value) { foreach (var e in Endpoints) e.TestResult = ""; }
+
     /// <summary>Checks the entered values without saving them. The provider and its decrypted key live only in this method.</summary>
     [RelayCommand]
     private async Task TestEndpoint(CustomEndpointRow row)
     {
-        if (row.ConnectionProblem() is { } problem) { row.TestResult = problem; return; }
-        row.TestResult = "Testing…";
-        string result;
+        if (row.ConnectionProblem() is { } problem) { row.ShowTestResult(problem, failed: true); return; }
+        row.ShowTestResult("Testing…", failed: false);
+        string result; bool failed;
         try
         {
             var id = row.Id.Length > 0 ? row.Id : SettingsService.EndpointId(row.Name ?? "", Endpoints.Select(e => e.Id));
-            var status = await _s.Settings.CreateTestProvider(row.ToSettings(id), row.EnteredKey).GetStatusAsync(_closed.Token);
+            var endpoint = row.ToSettings(id);
+            var provider = _s.Settings.CreateTestProvider(endpoint, row.EnteredKey, OpenCodePath);
+            var status = await provider.GetStatusAsync(_closed.Token);
+            failed = status.Error != null;
             result = status.Error ?? status.AuthDescription ?? "";
+            // Without an executable or a readable key the endpoint cannot be used at all, whatever was typed.
+            if (failed && endpoint.Models.Count > 0 && status.ExecutableFound && provider is not UnusableEndpointProvider)
+                result = $"Server did not list models: {result.TrimEnd('.')}. The {endpoint.Models.Count} typed models are used unverified.";
         }
         catch (OperationCanceledException) { return; }
-        catch (Exception ex) { result = ex.Message; }
+        catch (Exception ex) { result = ex.Message; failed = true; }
         // Edited in the meantime: the result would describe other values.
-        if (row.TestResult == "Testing…") row.TestResult = result;
+        if (row.TestResult == "Testing…") row.ShowTestResult(result, failed);
     }
 
     // ------------------------------------------------------------ agents

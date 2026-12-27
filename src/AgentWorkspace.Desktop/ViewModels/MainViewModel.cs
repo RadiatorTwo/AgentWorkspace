@@ -501,9 +501,12 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 var st = await p.GetStatusAsync(CancellationToken.None);
                 if (check != Volatile.Read(ref _providerCheck)) return;
-                if (!st.ExecutableFound && !await IsNeededAsync(p.Id)) parts.Add($"{p.DisplayName}: not found");
-                else if (!st.ExecutableFound) { parts.Add($"{p.DisplayName}: not found"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id); }
-                else if (st.Authenticated == false && SettingsService.IsCustomEndpoint(p.Id)) { parts.Add($"{p.DisplayName}: not available"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "", p.Id); }
+                // A custom endpoint has no login: whatever its status reports means that it cannot be used.
+                if (!st.ExecutableFound || SettingsService.IsCustomEndpoint(p.Id) && st.Error != null)
+                {
+                    parts.Add($"{p.DisplayName}: {(st.ExecutableFound ? "not available" : "not found")}");
+                    if (await IsNeededAsync(p.Id)) _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not available", st.Error ?? "The executable was not found. Set its path in Settings → Providers.", p.Id);
+                }
                 else if (st.Authenticated == false) { parts.Add($"{p.DisplayName}: not logged in"); _s.Notifications.Notify(NotificationSeverity.Warning, $"{p.DisplayName} is not logged in", (st.Error ?? "") + " Log in with the provider's own CLI; this application stores no credentials.", p.Id); }
                 else parts.Add($"{p.DisplayName} {st.Version}".Trim() + (st.Authenticated == true ? " ✓" : " (login not verified)"));
             }
@@ -512,7 +515,7 @@ public sealed partial class MainViewModel : ObservableObject
         _s.Pump.Post(() => { if (check == Volatile.Read(ref _providerCheck)) ProviderStatus = string.Join("   ", parts); });
     }
 
-    /// <summary>OpenCode is optional: a missing executable matters only once an endpoint is configured or an agent uses it.</summary>
+    /// <summary>OpenCode is optional: a problem with it matters only once an endpoint is configured or an agent uses it.</summary>
     private async Task<bool> IsNeededAsync(string providerId)
     {
         if (!UsesOpenCode(providerId) || _s.Settings.Current.CustomEndpoints.Count > 0) return true;

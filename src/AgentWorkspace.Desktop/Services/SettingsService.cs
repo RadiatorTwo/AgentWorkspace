@@ -58,7 +58,8 @@ public sealed record AppSettings
 
 /// <summary>Typed application settings stored in SQLite. The only credentials stored are the API keys of custom endpoints, encrypted with DPAPI; all other providers use their own CLI login.</summary>
 public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions claude, CodexProviderOptions codex, OpenCodeProviderOptions openCode, OrchestrationOptions orchestration, LiveSessionManager live,
-    NotificationService notifications, ProviderRegistry registry, ISecretProtector protector, ISecretRedactor redactor, AgentWorkspace.Orchestration.TaskScheduler scheduler)
+    NotificationService notifications, ProviderRegistry registry, ISecretProtector protector, ISecretRedactor redactor, AgentWorkspace.Orchestration.TaskScheduler scheduler,
+    LineTransportFactory? openCodeTransport = null)
 {
     private const string Key = "app.settings";
     private const string EndpointIdPrefix = "custom_";
@@ -146,9 +147,17 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
     public bool CanStoreKeys => protector.IsSupported;
     public string ProtectKey(string plain) => protector.Protect(plain);
 
-    /// <summary>A provider outside the registry, to check an endpoint before it is saved. A non-empty <paramref name="newKey"/> is used instead of the stored key.</summary>
-    public IAgentProvider CreateTestProvider(CustomEndpointSettings e, string newKey) =>
-        newKey.Length == 0 ? CreateProvider(e) : new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, newKey, e.Models));
+    /// <summary>
+    /// A provider outside the registry, to check an endpoint before it is saved. It knows none of the typed models: OpenCode lists those without asking the server.
+    /// </summary>
+    /// <param name="newKey">Used instead of the stored key unless empty.</param>
+    /// <param name="openCodePath">Used instead of the saved path unless blank.</param>
+    public IAgentProvider CreateTestProvider(CustomEndpointSettings e, string newKey, string? openCodePath)
+    {
+        var options = new OpenCodeProviderOptions { ExecutablePath = string.IsNullOrWhiteSpace(openCodePath) ? openCode.ExecutablePath : openCodePath.Trim(), ConfigDirectory = openCode.ConfigDirectory };
+        e = e with { Models = [] };
+        return newKey.Length == 0 ? CreateProvider(e, options) : CreateProvider(e, options, newKey);
+    }
 
     private void Apply(AppSettings s)
     {
@@ -168,20 +177,23 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
         var providers = s.OpenCodePath + "\n" + JsonSerializer.Serialize(s.CustomEndpoints, Json);
         if (providers == _appliedProviders) return;
         openCode.ExecutablePath = s.OpenCodePath;
-        registry.SetDynamic(s.CustomEndpoints.Where(e => e.Enabled).Select(CreateProvider).ToList());
+        registry.SetDynamic(s.CustomEndpoints.Where(e => e.Enabled).Select(e => CreateProvider(e, openCode)).ToList());
         _appliedProviders = providers;
         live.InvalidateModelCache();
         scheduler.Signal(); // a queued task may be able to run on a new or changed endpoint
     }
 
-    private IAgentProvider CreateProvider(CustomEndpointSettings e)
+    private OpenCodeProvider CreateProvider(CustomEndpointSettings e, OpenCodeProviderOptions options, string key) =>
+        new(options, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, key, e.Models), transportFactory: openCodeTransport);
+
+    private IAgentProvider CreateProvider(CustomEndpointSettings e, OpenCodeProviderOptions options)
     {
         var key = e.ProtectedApiKey.Length == 0 ? "" : protector.Unprotect(e.ProtectedApiKey);
         var problem = key == null ? "Stored key unreadable. Enter it again in Settings."
             : e.ProtectedApiKey.Length > 0 && key.Length < SecretRedactor.MinimumLength
                 ? $"API key too short to be protected in logs (minimum {SecretRedactor.MinimumLength} characters). Enter a longer key in Settings." : null;
         // A refused key is not handed on.
-        var provider = new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, problem == null ? key! : "", e.Models));
-        return problem == null ? provider : new UnusableEndpointProvider(provider, openCode, problem);
+        var provider = CreateProvider(e, options, problem == null ? key! : "");
+        return problem == null ? provider : new UnusableEndpointProvider(provider, options, problem);
     }
 }
