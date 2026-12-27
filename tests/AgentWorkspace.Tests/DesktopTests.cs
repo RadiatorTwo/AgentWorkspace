@@ -649,6 +649,40 @@ public class DesktopTests(HeadlessFixture ui)
     });
 
     [Fact]
+    public Task Attempt_history_still_names_an_unreachable_provider_after_its_block_ended() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("mockw2"));
+        shell.Codex.Handler = (_, _, _) => CutByUnreachableProvider();
+        var run = await StartFallbackTeamAsync(shell);
+        var item = await run("A");
+        shell.Sp.GetRequiredService<ProviderLimitTracker>().ReportReachable("codex");
+        shell.Vm.ShowTask(item.Id);
+        await HeadlessFixture.Until(() => shell.Vm.Tasks.HasSelection && shell.Vm.Tasks.Detail.Contains("#2"), what: "task detail");
+        Assert.Contains("- #1 cut off: provider unreachable · codex · mock-default · started ", shell.Vm.Tasks.Detail);
+
+        static async IAsyncEnumerable<AgentEvent> CutByUnreachableProvider()
+        {
+            await Task.Yield();
+            yield return new ProviderError(ProviderErrorKind.Unreachable, "ECONNREFUSED");
+            yield return new TurnCompleted(TurnOutcome.Failed, "", "ECONNREFUSED");
+        }
+    });
+
+    [Fact]
+    public Task Provider_info_shows_an_unreachable_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = new SettingsViewModel(shell.S, shell.Vm);
+        var codex = settings.Providers.First(p => p.Provider.Id == "codex");
+        var limits = shell.Sp.GetRequiredService<ProviderLimitTracker>();
+        limits.ReportUnreachable("codex");
+        await HeadlessFixture.Until(() => codex.LimitText.Length > 0, what: "unreachable text");
+        Assert.Matches(@"^Unreachable until (\w{3} )?\d\d:\d\d$", codex.LimitText);
+        limits.ReportReachable("codex");
+        await HeadlessFixture.Until(() => codex.LimitText == "", what: "cleared text");
+    });
+
+    [Fact]
     public Task Provider_info_shows_and_clears_the_limit_text() => ui.Run(async () =>
     {
         await using var shell = await StartAsync(show: false);

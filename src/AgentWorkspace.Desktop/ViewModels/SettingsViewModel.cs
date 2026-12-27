@@ -25,7 +25,7 @@ public sealed partial class ProviderInfoViewModel(IAgentProvider provider) : Obs
     public ObservableCollection<string> Models { get; } = [];
     [ObservableProperty] private string _status = "Not checked yet.";
     [ObservableProperty] private bool _isOk;
-    /// <summary>Until when a usage limit blocks the provider. Empty while it is free.</summary>
+    /// <summary>Until when a usage limit or an unreachable endpoint blocks the provider. Empty while it is free.</summary>
     [ObservableProperty] private string _limitText = "";
     public IReadOnlyList<ModelInfo> ModelInfos { get; set; } = [];
 }
@@ -242,7 +242,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     });
 
     private void UpdateLimitText(ProviderInfoViewModel info) => info.LimitText = _s.Limits.BlockedUntil(info.Provider.Id) is { } until
-        ? $"At usage limit until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
+        ? $"{(_s.Limits.BlockKind(info.Provider.Id) == ProviderBlockKind.Unreachable ? "Unreachable" : "At usage limit")} until {FallbackSelector.FormatUntil(until, DateTimeOffset.UtcNow)}" : "";
 
     public ObservableCollection<ProviderInfoViewModel> Providers { get; } = [];
     public ObservableCollection<AgentEditorItem> Agents { get; } = [];

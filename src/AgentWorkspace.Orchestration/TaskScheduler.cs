@@ -158,7 +158,9 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 if (choice.Blocked.Count > 0)
                 {
                     var now = clock.UtcNow;
-                    waits[t.Id] = new QueueWait(agent.Fallbacks.Count == 0 ? "Provider at usage limit" : "All providers at usage limit",
+                    var unreachable = choice.Blocked.Count(b => limits.BlockKind(b.ProviderId) == ProviderBlockKind.Unreachable);
+                    var problem = unreachable == 0 ? "at usage limit" : unreachable == choice.Blocked.Count ? "unreachable" : "unreachable or at usage limit";
+                    waits[t.Id] = new QueueWait($"{(agent.Fallbacks.Count == 0 ? "Provider" : "All providers")} {problem}",
                         string.Join(", ", choice.Blocked.Select(b => $"{b.ProviderId} until {FallbackSelector.FormatUntil(b.Until, now)}")));
                 }
                 else
@@ -263,8 +265,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
             running = running with { AttemptCount = attempt.Number };
             events.RaiseTaskChanged(running);
-            if (cut != null) notify.Notify(NotificationSeverity.Warning, "Task restarted after usage limit", $"{t.Title}: {cutProvider ?? "unknown"} → {agent.ProviderId}", agent.ProviderId);
-            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, afterLimitCut: cut != null));
+            if (cut != null) notify.Notify(NotificationSeverity.Warning, cut.UnreachableCut ? "Task restarted after unreachable provider" : "Task restarted after usage limit", $"{t.Title}: {cutProvider ?? "unknown"} → {agent.ProviderId}", agent.ProviderId);
+            entry.Completion = Task.Run(() => RunTaskAsync(entry, running, attempt, agent, project, session, wf, cut));
         }
         catch (Exception ex)
         {
@@ -274,12 +276,16 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         }
     }
 
-    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, bool afterLimitCut)
+    /// <summary>Errors that block the provider for a while, so that the task moves on to another one or waits.</summary>
+    private static bool IsBlockingKind(ProviderErrorKind kind) => kind is ProviderErrorKind.UsageLimit or ProviderErrorKind.Unreachable;
+
+    /// <param name="cut">The previous attempt, if a usage limit or an unreachable provider cut it off.</param>
+    private async Task RunTaskAsync(Running entry, TaskRecord t, TaskAttempt attempt, AgentDefinition agent, Project project, AgentSessionRecord session, WorkflowRecord wf, TaskAttempt? cut)
     {
         var timeoutReason = $"task timeout of {wf.Budget.TaskTimeoutMinutes} minutes exceeded; the turn was interrupted";
         var observed = new HashSet<string>(PathCanonicalizer.Comparer);
         var finalState = TaskState.Failed; string status = "failed"; string? reason = null; string finalText = ""; string? providerSessionId = null;
-        bool limitError = false, limitCut = false;
+        ProviderErrorKind? limitError = null, limitCut = null; // blocking kinds only
         var before = new Dictionary<string, Dictionary<string, string>>();
         try
         {
@@ -299,7 +305,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             (TaskRecord, TaskResult?)? continues = null;
             if (t.ContinuesTaskId != null && await store.GetTaskAsync(t.ContinuesTaskId).ConfigureAwait(false) is { } source && source.WorkerSessionId != session.Id)
                 continues = (source, await store.GetLatestResultAsync(source.Id).ConfigureAwait(false));
-            var prompt = Prompts.WorkerTask(t, prereqs, afterLimitCut, continues);
+            var prompt = Prompts.WorkerTask(t, prereqs, cut, continues);
             await live.AppendAsync(session.Id, MessageRole.Orchestrator, "message", prompt).ConfigureAwait(false);
 
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Max(1, wf.Budget.TaskTimeoutMinutes)), time ?? TimeProvider.System);
@@ -308,11 +314,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             {
                 if (e is FileOperationObserved f) lock (observed) observed.Add(f.Path);
                 if (e is SessionStarted s) providerSessionId = s.ProviderSessionId;
-                if (e is ProviderError { Kind: ProviderErrorKind.UsageLimit }) limitError = true;
+                if (e is ProviderError pe && IsBlockingKind(pe.Kind)) limitError ??= pe.Kind;
             }).ConfigureAwait(false);
             finalText = done.FinalText;
             providerSessionId = live.ProviderSessionIdOf(session.Id) ?? providerSessionId;
-            limitCut = limitError && done.Outcome == TurnOutcome.Failed;
+            limitCut = done.Outcome == TurnOutcome.Failed ? limitError : null;
             switch (done.Outcome)
             {
                 case TurnOutcome.Completed: finalState = TaskState.Completed; status = "completed"; break;
@@ -322,11 +328,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 default: finalState = TaskState.Failed; status = "failed"; reason = done.Error ?? "provider turn failed"; break;
             }
         }
-        catch (ProviderException ex) when (ex.Kind == ProviderErrorKind.UsageLimit)
+        catch (ProviderException ex) when (IsBlockingKind(ex.Kind))
         {
             // No notification: the limit tracker sends its own.
             reason = ex.Message;
-            limitCut = true;
+            limitCut = ex.Kind;
         }
         catch (ProviderException ex)
         {
@@ -354,24 +360,24 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                     if (before.TryGetValue(root, out var b))
                         foreach (var rel in GitReader.DiffSnapshots(b, after)) observed.Add(Path.GetFullPath(Path.Combine(root, rel)));
                 }
-            if (limitCut)
+            if (limitCut is { } kind)
             {
                 if (!entry.StopRequested && t.LimitRestarts < options.MaxUsageLimitRestarts
-                    && await TryRequeueAfterLimitCutAsync(entry, t, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false))
+                    && await TryRequeueAfterLimitCutAsync(entry, t, kind, attempt with { LocalSessionId = session.Id, ProviderSessionId = providerSessionId, ObservedChangedFiles = observed.Order(StringComparer.Ordinal).ToList() }).ConfigureAwait(false))
                     return;
-                // A stop that was asked for, or the time limit, wins over the usage limit.
+                // A stop that was asked for, or the time limit, wins over the block of the provider.
                 if (entry.CancelReason != null) { finalState = TaskState.Cancelled; status = "cancelled"; reason = entry.CancelReason; }
                 else if (entry.UserInterrupt) { finalState = TaskState.Interrupted; status = "interrupted"; reason = "interrupted by the user"; }
                 else if (entry.TimedOut) reason = timeoutReason;
                 else
                 {
-                    reason = $"usage limit reached on {agent.ProviderId}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
-                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.UsageLimit}", reason, agent.ProviderId);
+                    reason = $"{CutError(kind, agent.ProviderId)}; gave up after {options.MaxUsageLimitRestarts} automatic restarts";
+                    notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {kind}", reason, agent.ProviderId);
                 }
             }
-            // The provider's limit error raised no notification because the task might have been restarted. Providers report a turn that was asked to
+            // The provider's error raised no notification because the task might have been restarted. Providers report a turn that was asked to
             // stop as interrupted, so this does not depend on limitCut.
-            if (limitError && reason == timeoutReason) notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
+            if (limitError != null && reason == timeoutReason) notify.Notify(NotificationSeverity.Error, $"{agent.Name}: {ProviderErrorKind.Timeout}", reason, agent.ProviderId);
             observed.UnionWith(await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false));
             var (summary, evidence, files, verification, limitations) = ResultParser.Parse(finalText);
             if (status != "completed" && reason != null) summary = summary.Length > 0 ? $"{reason}\n\n{summary}" : reason;
@@ -402,26 +408,30 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         finally { entry.Cts.Dispose(); Signal(); }
     }
 
+    private static string CutError(ProviderErrorKind kind, string providerId) =>
+        (kind == ProviderErrorKind.Unreachable ? TaskAttempt.UnreachableError : "usage limit reached on ") + providerId;
+
     /// <summary>
-    /// Closes an attempt that a usage limit ended and puts its task back in the queue. The task is not finished: no result, no delivery, no
+    /// Closes an attempt that a usage limit or an unreachable provider ended and puts its task back in the queue. The task is not finished: no result, no delivery, no
     /// <see cref="TaskFinished"/>. The caller signals the scheduler afterwards.
     /// </summary>
     /// <returns>False if a stop was requested meanwhile. The task is then unchanged and the caller finishes it, overwriting the attempt.</returns>
-    private async Task<bool> TryRequeueAfterLimitCutAsync(Running entry, TaskRecord t, TaskAttempt attempt)
+    private async Task<bool> TryRequeueAfterLimitCutAsync(Running entry, TaskRecord t, ProviderErrorKind kind, TaskAttempt attempt)
     {
         // Even if worker sessions are kept after a task: the cut-off conversation is never resumed. Ending the process can take seconds, so this
         // comes before the decision below; a failure must not keep the task from being restarted.
         try { await live.CloseAsync(attempt.LocalSessionId!).ConfigureAwait(false); }
         catch (Exception ex) { logger.LogWarning(ex, "Error while closing the cut-off session of task {Task}", t.Id); }
         var now = clock.UtcNow;
-        var resets = limits.BlockedUntil(entry.ProviderId) is { } until ? $" (resets {FallbackSelector.FormatUntil(until, now)})" : "";
-        await store.UpdateAttemptAsync(attempt with { State = AttemptState.Failed, LimitCut = true, Error = $"usage limit reached on {entry.ProviderId}{resets}", FinishedAt = now }).ConfigureAwait(false);
+        var unreachable = kind == ProviderErrorKind.Unreachable;
+        var resets = limits.BlockedUntil(entry.ProviderId) is { } until ? $" ({(unreachable ? "blocked until" : "resets")} {FallbackSelector.FormatUntil(until, now)})" : "";
+        await store.UpdateAttemptAsync(attempt with { State = AttemptState.Failed, LimitCut = true, Error = CutError(kind, entry.ProviderId) + resets, FinishedAt = now }).ConfigureAwait(false);
         // The last point at which a stop prevents the restart. A later cancel is still carried out below; a later interrupt finds the task queued, where it has no effect.
         lock (entry) { if (entry.StopRequested) return false; }
         TaskRecord? queued = null;
         try
         {
-            queued = await store.TransitionAsync(t.Id, TaskState.Queued, $"restarted after usage limit on {entry.ProviderId}",
+            queued = await store.TransitionAsync(t.Id, TaskState.Queued, $"restarted after {(unreachable ? "endpoint unreachable" : "usage limit")} on {entry.ProviderId}",
                 x => x with { WorkerSessionId = null, LimitRestarts = x.LimitRestarts + 1 }, TaskStateMachine.ActiveStates).ConfigureAwait(false);
             events.RaiseTaskChanged(queued); // before the entry is removed, so the event of the next dispatch cannot overtake it
         }
@@ -439,7 +449,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         return true;
     }
 
-    /// <summary>Files changed by attempts that a usage limit cut off; those attempts have no result of their own.</summary>
+    /// <summary>Files changed by attempts that a usage limit or an unreachable provider cut off; those attempts have no result of their own.</summary>
     private async Task<IReadOnlyList<string>> FilesOfCutAttemptsAsync(string taskId) =>
         (await store.ListAttemptsAsync(taskId).ConfigureAwait(false)).Where(a => a.LimitCut).SelectMany(a => a.ObservedChangedFiles)
             .Distinct(PathCanonicalizer.Comparer).Order(StringComparer.Ordinal).ToList();
@@ -507,10 +517,11 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         catch (IllegalTransitionException) { return await store.GetTaskAsync(t.Id).ConfigureAwait(false) ?? t; }
         var attempt = await store.CreateAttemptAsync(t.Id).ConfigureAwait(false);
         await store.UpdateAttemptAsync(attempt with { State = state == TaskState.Cancelled ? AttemptState.Cancelled : AttemptState.Failed, Error = reason, FinishedAt = clock.UtcNow }).ConfigureAwait(false);
+        var cut = (await store.ListAttemptsAsync(t.Id).ConfigureAwait(false)).LastOrDefault(a => a.LimitCut);
         await store.SaveResultAsync(new TaskResult
         {
             TaskId = t.Id, AttemptId = attempt.Id, Status = status, Summary = reason, ObservedChangedFiles = await FilesOfCutAttemptsAsync(t.Id).ConfigureAwait(false),
-            Limitations = n.LimitRestarts > 0 ? "This attempt did not run; an earlier one was cut off by a usage limit." : "The task did not run.", CreatedAt = clock.UtcNow,
+            Limitations = cut == null ? "The task did not run." : $"This attempt did not run; an earlier one was cut off {(cut.UnreachableCut ? "because the provider was unreachable" : "by a usage limit")}.", CreatedAt = clock.UtcNow,
         }, t.WorkflowId).ConfigureAwait(false);
         n = n with { AttemptCount = attempt.Number };
         events.RaiseTaskChanged(n);
@@ -526,7 +537,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         return Task.CompletedTask;
     }
 
-    /// <summary>Explicit retry. Never automatic; the one exception is the restart after a usage limit, which does not come through here (<see cref="TryRequeueAfterLimitCutAsync"/>). <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
+    /// <summary>Explicit retry. Never automatic; the one exception is the restart after a usage limit or an unreachable provider, which does not come through here (<see cref="TryRequeueAfterLimitCutAsync"/>). <paramref name="userDecision"/> is true only for actions taken by the user in the UI.</summary>
     public async Task<TaskRecord> RetryAsync(string taskId, string? additionalInstructions, bool userDecision)
     {
         var t = await store.GetTaskAsync(taskId).ConfigureAwait(false) ?? throw new ToolException("not_found", "No such task.");

@@ -188,6 +188,63 @@ public sealed class ProviderLimitTrackerTests : IDisposable
     }
 
     [Fact]
+    public void Unreachable_blocks_for_the_unreachable_cooldown()
+    {
+        Assert.Equal(TimeSpan.FromMinutes(5), _options.UnreachableCooldown);
+        _tracker.ReportUnreachable("custom_x");
+        Assert.Equal(Now.AddMinutes(5), _tracker.BlockedUntil("custom_x"));
+        Assert.Equal(ProviderBlockKind.Unreachable, _tracker.BlockKind("custom_x"));
+        Assert.Equal((NotificationSeverity.Warning, "custom_x: endpoint unreachable", "Blocked until 12:05"), Assert.Single(_sink.Items));
+        _clock.UtcNow = Now.AddMinutes(5);
+        Assert.Null(_tracker.BlockKind("custom_x"));
+    }
+
+    [Fact]
+    public void Unreachable_does_not_shorten_a_usage_limit()
+    {
+        _tracker.Report("p", Reached("codex", Now.AddHours(2)));
+        _tracker.ReportUnreachable("p");
+        Assert.Equal(Now.AddHours(2), _tracker.BlockedUntil("p"));
+        Assert.Equal(ProviderBlockKind.UsageLimit, _tracker.BlockKind("p"));
+    }
+
+    [Fact]
+    public void Block_kind_is_that_of_the_block_that_ends_last()
+    {
+        _tracker.ReportUnreachable("p");
+        _tracker.Report("p", Reached("codex", Now.AddMinutes(1)));
+        Assert.Equal(ProviderBlockKind.Unreachable, _tracker.BlockKind("p"));
+        _tracker.Report("p", Reached("codex", Now.AddHours(1)));
+        Assert.Equal(ProviderBlockKind.UsageLimit, _tracker.BlockKind("p"));
+    }
+
+    [Fact]
+    public void Reachable_clears_only_the_unreachable_block()
+    {
+        _tracker.ReportUnreachable("p");
+        _tracker.ReportReachable("p");
+        Assert.Null(_tracker.BlockedUntil("p"));
+        Assert.Equal(["p", "p"], _changed);
+
+        _tracker.ReportUnreachable("p");
+        _tracker.Report("p", Reached("codex", Now.AddHours(2)));
+        _tracker.ReportReachable("p");
+        Assert.Equal(Now.AddHours(2), _tracker.BlockedUntil("p"));
+        Assert.Equal(ProviderBlockKind.UsageLimit, _tracker.BlockKind("p"));
+    }
+
+    [Fact]
+    public async Task Completed_turn_clears_the_unreachable_block()
+    {
+        await using var h = await TestHost.StartAsync();
+        var tracker = h.Services.GetRequiredService<ProviderLimitTracker>();
+        tracker.ReportUnreachable("mockc");
+        var session = await h.Engine.CreateSessionAsync(h.Project, h.CoordinatorAgent, SessionKind.Direct);
+        h.Engine.SendUserMessage(session.Id, "go");
+        await TestHost.EventuallyAsync(() => Task.FromResult(tracker.BlockedUntil("mockc")), b => b == null, what: "cleared block");
+    }
+
+    [Fact]
     public async Task Coordinator_session_limit_event_blocks_the_provider()
     {
         await using var h = await TestHost.StartAsync();
@@ -215,8 +272,9 @@ public sealed class ProviderLimitTrackerTests : IDisposable
 
     [Theory]
     [InlineData(ProviderErrorKind.UsageLimit, true)]
+    [InlineData(ProviderErrorKind.Unreachable, true)]
     [InlineData(ProviderErrorKind.AuthenticationRequired, false)]
-    public async Task Only_a_limit_error_at_session_start_blocks_the_provider(ProviderErrorKind kind, bool blocked)
+    public async Task Only_a_limit_or_unreachable_error_at_session_start_blocks_the_provider(ProviderErrorKind kind, bool blocked)
     {
         await using var h = await TestHost.StartAsync();
         h.Coordinator.StartFailure = _ => new ProviderException(kind, "start failed");

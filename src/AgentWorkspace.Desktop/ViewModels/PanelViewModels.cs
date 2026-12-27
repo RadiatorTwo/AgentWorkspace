@@ -192,7 +192,7 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
         if (attempts.Count > 0)
         {
             md.AppendLine("#### Attempts").AppendLine();
-            foreach (var a in attempts) md.AppendLine($"- #{a.Number} {(a.LimitCut ? "cut off by usage limit" : a.State.ToString())}{await ProviderAndModelAsync(a)} · started {a.StartedAt.ToLocalTime():HH:mm:ss}{(a.FinishedAt is { } f ? $" · finished {f.ToLocalTime():HH:mm:ss}" : "")}{(a.ProcessId is { } pid ? $" · pid {pid}" : "")}{(a.Error != null ? " · " + a.Error : "")}");
+            foreach (var a in attempts) md.AppendLine($"- #{a.Number} {(a.UnreachableCut ? "cut off: provider unreachable" : a.LimitCut ? "cut off by usage limit" : a.State.ToString())}{await ProviderAndModelAsync(a)} · started {a.StartedAt.ToLocalTime():HH:mm:ss}{(a.FinishedAt is { } f ? $" · finished {f.ToLocalTime():HH:mm:ss}" : "")}{(a.ProcessId is { } pid ? $" · pid {pid}" : "")}{(a.Error != null ? " · " + a.Error : "")}");
             md.AppendLine();
         }
         md.AppendLine("#### State history").AppendLine();

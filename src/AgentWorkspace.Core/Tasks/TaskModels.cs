@@ -66,7 +66,7 @@ public sealed record TaskRecord
     public string? WorkerSessionId { get; init; }
     public string? StateReason { get; init; }
     public int AttemptCount { get; init; }
-    /// <summary>Attempts cut short by a usage limit and restarted; they do not count against the attempt budget.</summary>
+    /// <summary>Attempts cut short by a usage limit or an unreachable provider and restarted; they do not count against the attempt budget.</summary>
     public int LimitRestarts { get; init; }
     public string? ContinuesTaskId { get; init; }
     public int CountedAttempts => AttemptCount - LimitRestarts;
@@ -91,8 +91,12 @@ public sealed record TaskAttempt
     public int? ProcessId { get; init; }
     public DateTimeOffset? ProcessStartTime { get; init; }
     public string? Error { get; init; }
-    /// <summary>The attempt was ended by a provider usage limit.</summary>
+    /// <summary>The attempt was ended by a provider usage limit or because the provider was unreachable.</summary>
     public bool LimitCut { get; init; }
+    /// <summary>Start of <see cref="Error"/>, before the provider ID, when an unreachable provider ended the attempt.</summary>
+    public const string UnreachableError = "endpoint unreachable on ";
+    /// <summary>Tells the two causes of <see cref="LimitCut"/> apart.</summary>
+    public bool UnreachableCut => LimitCut && Error?.StartsWith(UnreachableError, StringComparison.Ordinal) == true;
     /// <summary>Files observed changed during this attempt.</summary>
     public IReadOnlyList<string> ObservedChangedFiles { get; init; } = [];
     public DateTimeOffset StartedAt { get; init; }

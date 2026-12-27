@@ -10,7 +10,7 @@ public sealed record EntryChoice
     public AgentFallback? Entry { get; init; }
     /// <summary>The task's existing session belongs to the chosen provider and can be continued.</summary>
     public bool ReusesSession { get; init; }
-    /// <summary>Entries passed over only because of a usage limit, one per provider.</summary>
+    /// <summary>Entries passed over only because they are blocked (usage limit or unreachable), one per provider.</summary>
     public IReadOnlyList<(string ProviderId, DateTimeOffset Until)> Blocked { get; init; } = [];
     /// <summary>Entries passed over for a reason that waiting does not fix.</summary>
     public IReadOnlyList<(string ProviderId, string Problem)> Skipped { get; init; } = [];

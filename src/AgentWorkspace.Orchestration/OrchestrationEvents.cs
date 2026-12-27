@@ -19,7 +19,9 @@ public sealed class OrchestrationOptions
     public WorkflowBudget DefaultBudget { get; set; } = new();
     /// <summary>How long a provider counts as blocked by its usage limit when it reports no usable reset time.</summary>
     public TimeSpan UsageLimitCooldown { get; set; } = TimeSpan.FromMinutes(15);
-    /// <summary>How often one task may be restarted because of a usage limit.</summary>
+    /// <summary>How long a provider counts as blocked after its endpoint could not be reached.</summary>
+    public TimeSpan UnreachableCooldown { get; set; } = TimeSpan.FromMinutes(5);
+    /// <summary>How often one task may be restarted because of a usage limit or an unreachable provider.</summary>
     public int MaxUsageLimitRestarts { get; set; } = 5;
 }
 

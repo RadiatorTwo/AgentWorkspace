@@ -71,7 +71,7 @@ public interface IAgentSession : IAsyncDisposable
 /// <summary>PID alone is insufficient: the start time disambiguates PID reuse.</summary>
 public sealed record OwnedProcessIdentity(int Pid, DateTimeOffset StartTimeUtc, string ExecutablePath);
 
-public enum ProviderErrorKind { ExecutableNotFound, AuthenticationRequired, ModelUnavailable, ProcessExited, Timeout, Protocol, Unsupported, PolicyUnenforceable, Other, UsageLimit }
+public enum ProviderErrorKind { ExecutableNotFound, AuthenticationRequired, ModelUnavailable, ProcessExited, Timeout, Protocol, Unsupported, PolicyUnenforceable, Other, UsageLimit, Unreachable }
 
 public sealed class ProviderException(ProviderErrorKind kind, string message, Exception? inner = null) : Exception(message, inner)
 {

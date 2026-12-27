@@ -44,9 +44,9 @@ public static class Prompts
         return sb.ToString();
     }
 
-    /// <param name="afterLimitCut">The previous attempt was cut off by a usage limit.</param>
+    /// <param name="cut">The previous attempt, if a usage limit or an unreachable provider cut it off.</param>
     /// <param name="continues">The task this one follows up on, when it does not run in the session of that task.</param>
-    public static string WorkerTask(TaskRecord t, IReadOnlyList<(TaskRecord Task, TaskResult? Result)> prerequisites, bool afterLimitCut = false, (TaskRecord Task, TaskResult? Result)? continues = null)
+    public static string WorkerTask(TaskRecord t, IReadOnlyList<(TaskRecord Task, TaskResult? Result)> prerequisites, TaskAttempt? cut = null, (TaskRecord Task, TaskResult? Result)? continues = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"[ORCHESTRATOR] Delegated task {t.Id}");
@@ -69,8 +69,8 @@ public static class Prompts
             foreach (var (pt, pr) in prerequisites)
                 sb.AppendLine($"- {pt.Id} \"{pt.Title}\": {Clip(pr?.Summary ?? "(no result)", 3000)}");
         }
-        if (afterLimitCut)
-            sb.AppendLine().AppendLine("## Previous attempt").AppendLine("A previous attempt at this task was cut off by a provider usage limit and may have left partial changes. Inspect the current state of the files before continuing.");
+        if (cut != null)
+            sb.AppendLine().AppendLine("## Previous attempt").AppendLine($"A previous attempt at this task was cut off {(cut.UnreachableCut ? "because the provider was unreachable" : "by a provider usage limit")} and may have left partial changes. Inspect the current state of the files before continuing.");
         sb.AppendLine().AppendLine("Finish with the JSON report block described in your instructions.");
         return sb.ToString();
     }

@@ -4,8 +4,10 @@ using AgentWorkspace.Core.Providers;
 
 namespace AgentWorkspace.Orchestration;
 
+public enum ProviderBlockKind { UsageLimit, Unreachable }
+
 /// <summary>
-/// Remembers until when each provider is blocked by a usage limit. In memory only. Thread-safe; notifications and
+/// Remembers until when each provider is blocked by a usage limit or because its endpoint could not be reached. In memory only. Thread-safe; notifications and
 /// <see cref="Changed"/> are raised outside the lock.
 /// </summary>
 public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions options, INotificationSink notify) : IDisposable
@@ -18,9 +20,11 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
         public Timer? Timer { get; set; }
     }
 
+    private const string LimitTitle = "usage limit reached";
     private const string ErrorScope = "error";
     /// <summary>Scope of a status whose reset time a provider mapper read from an error message.</summary>
     private const string TextScope = "";
+    private const string UnreachableScope = "unreachable";
     private static readonly TimeSpan MaxPlausibleReset = TimeSpan.FromDays(8);
     /// <summary>Timers do not count time the machine spends asleep, so long waits re-check the clock at this interval.</summary>
     private static readonly TimeSpan MaxTimerStep = TimeSpan.FromMinutes(1);
@@ -35,35 +39,52 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
 
     public void Report(string providerId, UsageLimitStatus status)
     {
-        if (!status.Reached) { Clear(providerId, status.Scope); return; }
+        // The blocks derived from errors go too: they have no status of their own that could clear them.
+        if (!status.Reached) { Clear(providerId, status.Scope, TextScope, ErrorScope); return; }
         var now = clock.UtcNow;
         var until = status.ResetsAt is { } at && at > now && at <= now + MaxPlausibleReset ? at : now + options.UsageLimitCooldown;
-        SetBlock(providerId, status.Scope, now, until, onlyIfFree: false);
+        SetBlock(providerId, status.Scope, now, until, onlyIfFree: false, LimitTitle);
     }
 
     /// <summary>A limit error without status data: blocks for the cooldown. Does nothing while the provider is blocked, so it never overruns a known reset time.</summary>
     public void ReportLimitError(string providerId)
     {
         var now = clock.UtcNow;
-        SetBlock(providerId, ErrorScope, now, now + options.UsageLimitCooldown, onlyIfFree: true);
+        SetBlock(providerId, ErrorScope, now, now + options.UsageLimitCooldown, onlyIfFree: true, LimitTitle);
     }
+
+    /// <summary>The provider's endpoint could not be reached: blocks for a short time. Does nothing while the provider is blocked.</summary>
+    public void ReportUnreachable(string providerId)
+    {
+        var now = clock.UtcNow;
+        SetBlock(providerId, UnreachableScope, now, now + options.UnreachableCooldown, onlyIfFree: true, "endpoint unreachable");
+    }
+
+    /// <summary>The provider completed a turn, so its endpoint can be reached. Usage limits stay.</summary>
+    public void ReportReachable(string providerId) => Clear(providerId, UnreachableScope);
 
     /// <summary>Null when the provider is not blocked or its block has expired.</summary>
     public DateTimeOffset? BlockedUntil(string providerId)
     {
-        lock (_gate) return LatestBlock(providerId, clock.UtcNow);
+        lock (_gate) return LatestBlock(providerId, clock.UtcNow)?.Until;
     }
 
-    private DateTimeOffset? LatestBlock(string providerId, DateTimeOffset now)
+    /// <summary>Kind of the block that ends last; null when the provider is free.</summary>
+    public ProviderBlockKind? BlockKind(string providerId)
+    {
+        lock (_gate) return LatestBlock(providerId, clock.UtcNow)?.Kind;
+    }
+
+    private (DateTimeOffset Until, ProviderBlockKind Kind)? LatestBlock(string providerId, DateTimeOffset now)
     {
         if (!_blocks.TryGetValue(providerId, out var scopes)) return null;
-        DateTimeOffset? latest = null;
-        foreach (var b in scopes.Values)
-            if (b.Until > now && (latest == null || b.Until > latest)) latest = b.Until;
+        (DateTimeOffset Until, ProviderBlockKind Kind)? latest = null;
+        foreach (var (scope, b) in scopes)
+            if (b.Until > now && (latest == null || b.Until > latest.Value.Until)) latest = (b.Until, scope == UnreachableScope ? ProviderBlockKind.Unreachable : ProviderBlockKind.UsageLimit);
         return latest;
     }
 
-    private void SetBlock(string providerId, string scope, DateTimeOffset now, DateTimeOffset until, bool onlyIfFree)
+    private void SetBlock(string providerId, string scope, DateTimeOffset now, DateTimeOffset until, bool onlyIfFree, string title)
     {
         bool wasFree;
         lock (_gate)
@@ -83,18 +104,17 @@ public sealed class ProviderLimitTracker(IClock clock, OrchestrationOptions opti
             block.Timer = new Timer(_ => OnTimer(providerId, scope, block), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             Arm(block);
         }
-        if (wasFree) notify.Notify(NotificationSeverity.Warning, $"{providerId}: usage limit reached", $"Blocked until {FallbackSelector.FormatUntil(until, now)}", providerId);
+        if (wasFree) notify.Notify(NotificationSeverity.Warning, $"{providerId}: {title}", $"Blocked until {FallbackSelector.FormatUntil(until, now)}", providerId);
         RaiseChanged(providerId);
     }
 
-    /// <summary>Clears the scope and the blocks derived from errors: those have no status of their own that could clear them.</summary>
-    private void Clear(string providerId, string scope)
+    private void Clear(string providerId, params string[] keys)
     {
         var cleared = false;
         lock (_gate)
         {
             if (!_blocks.TryGetValue(providerId, out var scopes)) return;
-            foreach (var key in new[] { scope, TextScope, ErrorScope })
+            foreach (var key in keys)
             {
                 if (!scopes.Remove(key, out var block)) continue;
                 block.Timer?.Dispose();
