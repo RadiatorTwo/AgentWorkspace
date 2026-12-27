@@ -83,7 +83,7 @@ public static class OpenCodePolicy
             : new(PermissionCategory.ExternalDirectories, PermissionPolicy.Min(decision.Level, p.ExternalDirectories), $"{decision.Reason} outside the session directories");
     }
 
-    /// <summary>Resources of the "tool.use" policy entries that hard-deny what the policy denies.</summary>
+    /// <summary>Resources of the "tool.use" policy entries that hard-deny what the policy denies, plus what no managed session may use.</summary>
     public static IReadOnlyList<string> DeniedResources(PermissionPolicy p)
     {
         var list = new List<string>();
@@ -96,6 +96,9 @@ public static class OpenCodePolicy
             if (p.GitPush == PermissionLevel.Deny) list.Add("shell:git push *");
             if (p.GitCommit == PermissionLevel.Deny) list.Add("shell:git commit *");
         }
+        // Always denied: child sessions use their own agent's permission rules, which the ask rule on the build agent does not cover.
+        // Denied here and not only by the host, because a rejected request ends the whole turn.
+        list.Add("subagent:*");
         return list;
     }
 

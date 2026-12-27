@@ -40,7 +40,8 @@ public class OpenCodePolicyTests
     {
         var config = OpenCodeConfig.Build(null, PermissionPolicy.ReadOnly);
         Assert.Equal("""[{"action":"*","resource":"*","effect":"ask"}]""", config["agents"]!["build"]!["permissions"]!.ToJsonString());
-        Assert.Equal(["edit:*", "shell:*", "webfetch:*", "websearch:*"], Resources(config));
+        Assert.Equal(["edit:*", "shell:*", "webfetch:*", "websearch:*", "subagent:*"], Resources(config));
+        Assert.Contains("subagent:*", Resources(OpenCodeConfig.Build(null, PermissionPolicy.Writer)));
         Assert.All(config["policies"]!.AsArray(), e => { Assert.Equal("tool.use", (string?)e!["action"]); Assert.Equal("deny", (string?)e["effect"]); });
         Assert.False(config.ContainsKey("providers"));
 
@@ -51,11 +52,10 @@ public class OpenCodePolicyTests
     public void Denied_resources_per_category()
     {
         var all = new PermissionPolicy { Write = PermissionLevel.Allow, Commands = PermissionLevel.Allow, Network = PermissionLevel.Allow, GitCommit = PermissionLevel.Allow, GitPush = PermissionLevel.Allow };
-        Assert.Empty(OpenCodePolicy.DeniedResources(all));
-        Assert.False(OpenCodeConfig.Build(null, all).ContainsKey("policies"));
-        Assert.Equal(["read:*", "glob:*", "grep:*"], OpenCodePolicy.DeniedResources(all with { Read = PermissionLevel.Deny }));
-        Assert.Equal(["shell:git push *", "shell:git commit *"], OpenCodePolicy.DeniedResources(all with { GitPush = PermissionLevel.Deny, GitCommit = PermissionLevel.Deny }));
-        Assert.Equal(["shell:*"], OpenCodePolicy.DeniedResources(all with { Commands = PermissionLevel.Deny, GitPush = PermissionLevel.Deny, GitCommit = PermissionLevel.Deny }));
+        Assert.Equal(["subagent:*"], OpenCodePolicy.DeniedResources(all));
+        Assert.Equal(["read:*", "glob:*", "grep:*", "subagent:*"], OpenCodePolicy.DeniedResources(all with { Read = PermissionLevel.Deny }));
+        Assert.Equal(["shell:git push *", "shell:git commit *", "subagent:*"], OpenCodePolicy.DeniedResources(all with { GitPush = PermissionLevel.Deny, GitCommit = PermissionLevel.Deny }));
+        Assert.Equal(["shell:*", "subagent:*"], OpenCodePolicy.DeniedResources(all with { Commands = PermissionLevel.Deny, GitPush = PermissionLevel.Deny, GitCommit = PermissionLevel.Deny }));
     }
 
     [Theory]

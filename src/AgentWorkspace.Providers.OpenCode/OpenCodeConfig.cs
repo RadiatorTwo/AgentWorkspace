@@ -22,8 +22,7 @@ public static class OpenCodeConfig
         {
             // Set on the build agent: agent rules are applied last, so an allow-all rule in the project's opencode.json does not win.
             config["agents"] = new JsonObject { ["build"] = new JsonObject { ["permissions"] = new JsonArray(Rule("*", "*", "ask")) } };
-            var denied = OpenCodePolicy.DeniedResources(policy);
-            if (denied.Count > 0) config["policies"] = new JsonArray([.. denied.Select(r => Rule("tool.use", r, "deny"))]);
+            config["policies"] = new JsonArray([.. OpenCodePolicy.DeniedResources(policy).Select(r => Rule("tool.use", r, "deny"))]);
         }
         if (endpoint != null)
         {
