@@ -256,7 +256,9 @@ public class OpenCodeAdapterTests
     private sealed class FakeOpenCode
     {
         public FakeTransport Transport { get; } = new();
-        public string[] Models { get; init; } = AllModels;
+        public string[] Models { get; set; } = AllModels;
+        /// <summary>Models that only appear in an update after session/new was answered, as those of an endpoint can.</summary>
+        public string[]? LateModels { get; init; }
         public string[] Modes { get; init; } = ["build", "plan"];
         public string Mode { get; set; } = "build";
         public string Model { get; set; } = "ollama/gemma4:26b";
@@ -281,6 +283,7 @@ public class OpenCodeAdapterTests
                 case "initialize": Result(id!, """{"protocolVersion":1}"""); break;
                 case "session/new":
                     if (FailNewSession != null) Error(id!, FailNewSession); else Result(id!, "{\"sessionId\":\"ses_test\"," + Options()[1..]);
+                    if (LateModels != null) { Models = LateModels; UpdateOptions(); }
                     break;
                 case "session/resume": Result(id!, Options()); break;
                 case "session/delete": Error(id!, """{"code":-32601,"message":"not supported"}"""); break;
@@ -296,6 +299,9 @@ public class OpenCodeAdapterTests
 
         public void Result(string id, string result) => Transport.Out($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
         public void Error(string id, string error) => Transport.Out($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}");
+
+        public void Update(string update) => Transport.Out($"{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"ses_test\",\"update\":{update}}}}}");
+        public void UpdateOptions() => Update("{\"sessionUpdate\":\"config_option_update\"," + Options()[1..]);
 
         private string Options()
         {
@@ -328,8 +334,8 @@ public class OpenCodeAdapterTests
 
     // "dotnet" stands in for the executable: it is on the PATH of every machine that runs these tests, and the transport is fake.
     private static OpenCodeProvider Provider(FakeOpenCode server, OpenCodeEndpoint? endpoint = null, Func<IReadOnlyCollection<string>>? customIds = null,
-        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null) =>
-        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
+        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null, TimeSpan? modelWait = null) =>
+        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir, ModelWait = modelWait ?? TimeSpan.FromMilliseconds(50) }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
 
     private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, Func<AgentEvent, Task>? on = null, string prompt = "hi")
     {
@@ -507,6 +513,140 @@ public class OpenCodeAdapterTests
 
         var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { Mode = "plan", Modes = ["plan", "mine"] }).StartSessionAsync(Opts(), ct));
         Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task Models_that_appear_after_the_session_has_started_are_awaited()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FakeOpenCode Late() => new() { Models = ["ollama/gemma4:26b"], LateModels = AllModels };
+        var wait = TimeSpan.FromSeconds(30);
+        foreach (var model in new[] { "", "fake-coder" })
+        {
+            var server = Late();
+            await using (await Provider(server, Endpoint, modelWait: wait).StartSessionAsync(Opts() with { Model = model }, ct)) Assert.Equal(["model=custom_m/fake-coder"], server.SetOptions());
+        }
+        Assert.Equal(3, (await Provider(Late(), Endpoint, modelWait: wait).ListModelsAsync(ct)).Count);
+
+        // The models are there but not the wanted one: nothing to wait for.
+        var wrong = Provider(new FakeOpenCode(), Endpoint, modelWait: Timeout.InfiniteTimeSpan).StartSessionAsync(Opts() with { Model = "nope" }, ct);
+        Assert.Equal(ProviderErrorKind.ModelUnavailable, (await Assert.ThrowsAsync<ProviderException>(() => wrong.WaitAsync(wait, ct))).Kind);
+
+        // A process that dies meanwhile is not waited for.
+        var dying = new FakeOpenCode { Models = [] };
+        var start = Provider(dying, Endpoint, modelWait: Timeout.InfiniteTimeSpan).StartSessionAsync(Opts(), ct);
+        dying.Transport.Exit(1);
+        Assert.Equal(ProviderErrorKind.ProcessExited, (await Assert.ThrowsAsync<ProviderException>(() => start.WaitAsync(wait, ct))).Kind);
+    }
+
+    [Theory]
+    [InlineData("/x hello", true)]
+    [InlineData(" \t\r\n/x hello", true)]
+    [InlineData("\uFEFF/x hello", true)]
+    [InlineData("see /x", false)]
+    [InlineData("", false)]
+    public async Task Prompt_that_opencode_would_run_as_a_command_is_sent_as_text(string prompt, bool prefixed)
+    {
+        var server = new FakeOpenCode();
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        await RunAsync(s, prompt: prompt);
+        Assert.Equal(prefixed ? "Message:\n" + prompt : prompt, Assert.Single(server.Sent("session/prompt"))["prompt"]![0]!["text"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Leaving_the_build_agent_ends_the_session(bool interrupted)
+    {
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)) };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e =>
+        {
+            if (e is not ApprovalRequested) return;
+            if (interrupted) await s.InterruptAsync();
+            server.Mode = "plan";
+            server.UpdateOptions();
+        });
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, Assert.Single(ev.OfType<ProviderError>()).Kind);
+        var done = Assert.IsType<TurnCompleted>(ev[^1]);
+        Assert.Equal(TurnOutcome.Failed, done.Outcome);
+        Assert.Contains("'plan'", done.Error);
+        Assert.Equal(interrupted ? "cancelled" : "reject", server.Answers()[0]);
+        Assert.True(SpinWait.SpinUntil(() => server.Transport.Killed, TimeSpan.FromSeconds(10)));
+
+        // The next turn names the same reason and sends nothing.
+        var next = await RunAsync(s);
+        Assert.Equal([typeof(ProviderError), typeof(TurnCompleted)], next.Select(e => e.GetType()));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ((ProviderError)next[0]).Kind);
+        Assert.Single(server.Sent("session/prompt"));
+    }
+
+    [Fact]
+    public async Task Requests_after_leaving_the_build_agent_are_rejected()
+    {
+        // The user allowed this kind of request for the whole session; the switch overrides that.
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)) };
+        server.Transport.SurvivesKill = true;
+        server.OnAnswer = (id, _, o) => { if (id == "0") { o.Mode = "plan"; o.UpdateOptions(); o.Transport.Out(Request(1)); } };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        await RunAsync(s, async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.AllowAlways); });
+        Assert.True(SpinWait.SpinUntil(() => server.Answers().Count == 2, TimeSpan.FromSeconds(10)));
+        Assert.Equal(["once", "reject"], server.Answers());
+    }
+
+    [Fact]
+    public async Task Update_that_keeps_the_build_agent_changes_nothing()
+    {
+        var server = new FakeOpenCode { OnPrompt = (id, o) => { o.UpdateOptions(); o.Result(id, """{"stopReason":"end_turn"}"""); } };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+        Assert.False(server.Transport.Killed);
+    }
+
+    private static string Retry(int status, string more = "") =>
+        $"{{\"sessionUpdate\":\"session_info_update\",\"_meta\":{{\"opencode/retry\":{{\"attempt\":2,\"error\":{{\"type\":\"provider.rate-limit\",\"message\":\"Too many requests {Key}\",\"status\":{status}{more}}}}}}}}}";
+
+    [Theory]
+    [InlineData(",\"retryAfterMs\":120000", 120)]
+    [InlineData("", null)]
+    public async Task Rate_limit_that_opencode_would_wait_out_ends_the_turn_as_a_usage_limit(string retryAfter, int? seconds)
+    {
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (_, o) => { o.Update(Retry(429, retryAfter)); o.Update(Retry(429, retryAfter)); },
+            OnCancel = o => o.Result(o.PromptId, """{"stopReason":"cancelled"}"""),
+        };
+        await using var s = await Provider(server, Endpoint).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = (await RunAsync(s)).Where(e => e is not RawDiagnostic).ToList();
+        Assert.Equal([typeof(UsageLimitStatus), typeof(ProviderError), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+        var limit = (UsageLimitStatus)ev[0];
+        Assert.True(limit.Reached);
+        if (seconds == null) Assert.Null(limit.ResetsAt);
+        else Assert.InRange((limit.ResetsAt!.Value - DateTimeOffset.UtcNow).TotalSeconds, seconds.Value - 20, seconds.Value);
+        Assert.Equal((ProviderErrorKind.UsageLimit, "Too many requests [REDACTED]"), (((ProviderError)ev[1]).Kind, ((ProviderError)ev[1]).Message));
+        Assert.Equal(TurnOutcome.Failed, ((TurnCompleted)ev[2]).Outcome);
+        Assert.DoesNotContain(ev, e => e.ToString()!.Contains(Key));
+        Assert.Single(server.Sent("session/cancel"));
+
+        // The limit belongs to that turn only.
+        server.OnPrompt = (id, o) => o.Result(id, """{"stopReason":"end_turn"}""");
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Other_retries_are_left_to_opencode_and_an_interrupt_stays_one()
+    {
+        var server = new FakeOpenCode { OnPrompt = (id, o) => { o.Update(Retry(503)); o.Result(id, """{"stopReason":"end_turn"}"""); } };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+        Assert.Empty(server.Sent("session/cancel"));
+
+        // The user interrupted before the limit was reported.
+        server.OnPrompt = (_, o) => o.Transport.Out(Request(0));
+        server.OnCancel = o => { o.Update(Retry(429)); o.Result(o.PromptId, """{"stopReason":"cancelled"}"""); };
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested) await s.InterruptAsync(); });
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+        Assert.Single(server.Sent("session/cancel"));
     }
 
     [Fact]

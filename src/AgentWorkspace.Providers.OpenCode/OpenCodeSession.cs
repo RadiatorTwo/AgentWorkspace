@@ -32,6 +32,12 @@ public sealed class OpenCodeSession : IAgentSession
     private readonly ConcurrentDictionary<string, byte> _sessionGrants = new();
     /// <summary>Null as soon as the turn has its TurnCompleted.</summary>
     private Channel<AgentEvent>? _turn;
+    /// <summary>Collects option updates while the session starts.</summary>
+    private readonly OpenCodeOptionUpdates _updates = new();
+    /// <summary>Set once the session is known to run as <see cref="Agent"/>. From then on leaving it ends the session.</summary>
+    private bool _started;
+    /// <summary>Why the session was ended; null while it may go on.</summary>
+    private string? _ended;
     private int _turnActive;
     private bool _rolePromptDue;
 
@@ -47,7 +53,7 @@ public sealed class OpenCodeSession : IAgentSession
         rpc.OnNotification = OnNotification;
         rpc.OnServerRequest = OnServerRequest;
         rpc.OnDiagnostic = (stream, line) => { lock (_gate) Emit(new RawDiagnostic(stream, Clip(line, 4000))); };
-        rpc.OnClosed = message => { lock (_gate) FailTurn(ProviderErrorKind.ProcessExited, message, "process exited"); };
+        rpc.OnClosed = message => { _updates.Close(_redactor.Redact(message)); lock (_gate) FailTurn(ProviderErrorKind.ProcessExited, message, "process exited"); };
     }
 
     /// <summary>The orchestrator MCP server this session gets; null when it has none or may not delegate.</summary>
@@ -56,7 +62,8 @@ public sealed class OpenCodeSession : IAgentSession
     /// <param name="modelValue">Value of OpenCode's <c>model</c> option (<c>provider/model</c>); empty takes the endpoint's first model, or keeps OpenCode's choice without an endpoint.</param>
     /// <param name="configPath">The config file the process was started with. The session deletes it when it is disposed.</param>
     /// <param name="endpoint">The custom endpoint whose models are the only ones this session may use; null for the built-in provider.</param>
-    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, OpenCodeEndpoint? endpoint, ISecretRedactor redactor, CancellationToken ct)
+    /// <param name="modelWait">How long the endpoint's models may take to appear.</param>
+    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, OpenCodeEndpoint? endpoint, TimeSpan modelWait, ISecretRedactor redactor, CancellationToken ct)
     {
         var session = new OpenCodeSession(rpc, o, configPath, redactor);
         await InitializeAsync(rpc, redactor, ct).ConfigureAwait(false);
@@ -90,11 +97,16 @@ public sealed class OpenCodeSession : IAgentSession
             options = OpenCodeEventMapper.Prop(await CallAsync(rpc, "session/set_config_option",
                 new JsonObject { ["sessionId"] = session.ProviderSessionId, ["configId"] = id, ["value"] = value }, redactor, ct).ConfigureAwait(false), "configOptions");
         string CurrentAgent() => OpenCodeEventMapper.Str(ConfigOption(options, "mode"), "currentValue");
-
         // Fail closed: under any other agent OpenCode would run tools without asking the host.
+        void RequireAgent()
+        {
+            if (CurrentAgent() != Agent)
+                throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, $"OpenCode does not run the session as its '{Agent}' agent, the only one that asks for permission. The session was not started.");
+        }
+
         if (CurrentAgent() != Agent && OptionValues(ConfigOption(options, "mode")).Any(v => v.Value == Agent)) await SetAsync("mode", Agent).ConfigureAwait(false);
-        if (CurrentAgent() != Agent)
-            throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, $"OpenCode does not run the session as its '{Agent}' agent, the only one that asks for permission. The session was not started.");
+        RequireAgent();
+        if (endpoint != null) options = await session._updates.WaitForModelsAsync(options, endpoint, modelValue, modelWait, ct).ConfigureAwait(false);
         if (modelValue.Length == 0 && endpoint != null)
             modelValue = OptionValues(ConfigOption(options, "model")).Select(v => v.Value).FirstOrDefault(endpoint.Owns) ?? throw new ProviderException(ProviderErrorKind.ModelUnavailable, endpoint.NoModels);
         if (modelValue.Length > 0)
@@ -106,6 +118,9 @@ public sealed class OpenCodeSession : IAgentSession
                 throw new ProviderException(ProviderErrorKind.ModelUnavailable, $"OpenCode did not switch to '{modelValue}'; it reports '{current}'. The session was not started.");
         }
         if (o.Effort.Length > 0 && ConfigOption(options, "effort").ValueKind == JsonValueKind.Object) await SetAsync("effort", o.Effort).ConfigureAwait(false);
+        RequireAgent();
+        session._updates.Close("The session has started.");
+        lock (session._gate) session._started = true;
         return session;
     }
 
@@ -130,7 +145,7 @@ public sealed class OpenCodeSession : IAgentSession
     internal static IEnumerable<(string Value, string Name)> OptionValues(JsonElement option) => OpenCodeEventMapper.Items(option, "options").SelectMany(o =>
         OpenCodeEventMapper.Prop(o, "options").ValueKind == JsonValueKind.Array ? OptionValues(o) : [(OpenCodeEventMapper.Str(o, "value"), OpenCodeEventMapper.Str(o, "name"))]);
 
-    // Emit, CancelPending and FailTurn are called with _gate held.
+    // Emit, CancelPending, FailTurn and LeaveAgent are called with _gate held.
     private void Emit(AgentEvent e) => _turn?.Writer.TryWrite(e switch
     {
         // The agent can read the endpoint's key from its environment, so it can turn up in anything it writes.
@@ -155,17 +170,46 @@ public sealed class OpenCodeSession : IAgentSession
         CancelPending(pendingReason);
         if (_turn == null) return;
         Emit(new ProviderError(kind, message));
-        Emit(new TurnCompleted(_state.InterruptRequested ? TurnOutcome.Interrupted : TurnOutcome.Failed, _state.LastAgentMessage, message));
+        Emit(new TurnCompleted(_state.InterruptRequested && kind != ProviderErrorKind.PolicyUnenforceable ? TurnOutcome.Interrupted : TurnOutcome.Failed, _state.LastAgentMessage, message));
         _turn = null;
+    }
+
+    /// <summary>Ends the session: under another agent OpenCode runs tools without asking.</summary>
+    private void LeaveAgent(string mode)
+    {
+        if (_ended != null) return;
+        _ended = $"OpenCode switched the session to its '{mode}' agent. Only '{Agent}' asks the host before a tool runs, so the session was ended.";
+        var open = new List<string>();
+        foreach (var id in _pending.Keys)
+            if (_pending.TryRemove(id, out var p))
+            {
+                open.Add(id);
+                Emit(new ApprovalAutoResolved(id, p.Decision.Category, p.Tool, p.Summary, ApprovalDecision.Deny, "session ended"));
+            }
+        FailTurn(ProviderErrorKind.PolicyUnenforceable, _ended, "session ended");
+        _ = EndProcessAsync(open);
+    }
+
+    private async Task EndProcessAsync(List<string> open)
+    {
+        // Bounded: a process that no longer reads its input must not outlive this.
+        await Task.WhenAny(Task.WhenAll(open.Select(id => AnswerAsync(id, "reject"))), Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+        _rpc.Transport.Kill();
     }
 
     private void OnNotification(string method, JsonElement p)
     {
+        _updates.Add(method, p);
         lock (_gate)
         {
+            if (_started && OpenCodeOptionUpdates.Read(method, p) is { ValueKind: not JsonValueKind.Undefined } options
+                && OpenCodeEventMapper.Str(ConfigOption(options, "mode"), "currentValue") is var mode && mode != Agent) LeaveAgent(mode);
+            var limited = _state.UsageLimit != null;
             var any = false;
             if (method == "session/update")
                 foreach (var e in OpenCodeEventMapper.MapUpdate(OpenCodeEventMapper.Prop(p, "update"), _state)) { any = true; Emit(e); }
+            // Waiting is left to the host, which can move the work to another provider meanwhile.
+            if (!limited && _state.UsageLimit != null && _turn != null) _ = CancelTurnAsync("usage limit");
             if (!any && p.ValueKind != JsonValueKind.Undefined) Emit(new RawDiagnostic("stdout", Clip(method + " " + p.GetRawText(), 4000)));
         }
     }
@@ -195,7 +239,12 @@ public sealed class OpenCodeSession : IAgentSession
         string? answer;
         lock (_gate)
         {
-            if (d.Level == PermissionLevel.Deny)
+            if (_ended != null)
+            {
+                answer = "reject";
+                Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Deny, "session ended"));
+            }
+            else if (d.Level == PermissionLevel.Deny)
             {
                 answer = "reject";
                 _state.RejectedSummary = summary;
@@ -206,7 +255,7 @@ public sealed class OpenCodeSession : IAgentSession
                 answer = "once";
                 Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Allow, d.Level == PermissionLevel.Allow ? $"policy allows {d.Reason}" : $"user always allows {d.Reason} in this session"));
             }
-            else if (_turn == null || _state.InterruptRequested) answer = null; // Nobody is left to answer it.
+            else if (_turn == null || _state.InterruptRequested || _state.UsageLimit != null) answer = null; // Nobody is left to answer it.
             else
             {
                 _pending[idRaw] = new Pending(d, tool, summary);
@@ -272,21 +321,32 @@ public sealed class OpenCodeSession : IAgentSession
         return delivered;
     }
 
-    public async Task InterruptAsync()
+    public Task InterruptAsync()
     {
-        List<string> open;
         lock (_gate)
         {
-            if (_turn == null || _rpc.IsClosed) return;
+            if (_turn == null || _rpc.IsClosed) return Task.CompletedTask;
             _state.InterruptRequested = true;
-            open = [.. _pending.Keys];
-            CancelPending("interrupted");
+            // If OpenCode does not react, the pump terminates the process after the grace period.
+            return CancelTurnAsync("interrupted");
         }
-        // If OpenCode does not react, the pump terminates the process after the grace period.
+    }
+
+    /// <summary>Asks OpenCode to end the turn. Called with _gate held. The turn ends with the answer to its prompt.</summary>
+    private async Task CancelTurnAsync(string reason)
+    {
+        List<string> open = [.. _pending.Keys];
+        CancelPending(reason);
         await SendAsync(() => _rpc.NotifyAsync("session/cancel", new JsonObject { ["sessionId"] = ProviderSessionId })).ConfigureAwait(false);
         // ACP requires a client that cancels to answer the open permission requests with "cancelled".
         foreach (var id in open) await AnswerAsync(id, null).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Keeps OpenCode from reading the prompt as a slash command: a command file in the project can run shell commands and switch the agent without asking.
+    /// OpenCode ignores leading white space as JavaScript's trim does, which counts U+FEFF as well.
+    /// </summary>
+    private static string AsText(string prompt) => prompt.FirstOrDefault(c => !char.IsWhiteSpace(c) && c != '\uFEFF') == '/' ? "Message:\n" + prompt : prompt;
 
     public async IAsyncEnumerable<AgentEvent> RunTurnAsync(string prompt, [EnumeratorCancellation] CancellationToken ct)
     {
@@ -299,12 +359,16 @@ public sealed class OpenCodeSession : IAgentSession
                 // Clears what a turn without an answer, or a late update, left behind.
                 _state.EndTurn();
                 _turn = channel;
-                var blocks = new JsonArray();
-                if (_rolePromptDue) blocks.Add(new JsonObject { ["type"] = "text", ["text"] = _options.RolePrompt, ["annotations"] = new JsonObject { ["audience"] = new JsonArray("assistant") } });
-                _rolePromptDue = false;
-                blocks.Add(new JsonObject { ["type"] = "text", ["text"] = prompt });
-                // Written under the lock, so that the cancel notification of an interrupt cannot overtake the prompt.
-                _ = FinishTurnAsync(_rpc.RequestAsync("session/prompt", new JsonObject { ["sessionId"] = ProviderSessionId, ["prompt"] = blocks }, null, CancellationToken.None), channel);
+                if (_ended != null) FailTurn(ProviderErrorKind.PolicyUnenforceable, _ended, "session ended");
+                else
+                {
+                    var blocks = new JsonArray();
+                    if (_rolePromptDue) blocks.Add(new JsonObject { ["type"] = "text", ["text"] = _options.RolePrompt, ["annotations"] = new JsonObject { ["audience"] = new JsonArray("assistant") } });
+                    _rolePromptDue = false;
+                    blocks.Add(new JsonObject { ["type"] = "text", ["text"] = AsText(prompt) });
+                    // Written under the lock, so that the cancel notification of an interrupt cannot overtake the prompt.
+                    _ = FinishTurnAsync(_rpc.RequestAsync("session/prompt", new JsonObject { ["sessionId"] = ProviderSessionId, ["prompt"] = blocks }, null, CancellationToken.None), channel);
+                }
             }
             await foreach (var e in TurnPump.PumpAsync(channel.Reader, InterruptAsync, _rpc.Transport.Kill, _options.IdleTimeout, () => !_pending.IsEmpty, () => _redactor.Redact(_state.LastAgentMessage), "OpenCode", ct).ConfigureAwait(false))
                 yield return e;
@@ -323,12 +387,12 @@ public sealed class OpenCodeSession : IAgentSession
         try
         {
             var result = await prompt.ConfigureAwait(false);
-            map = () => OpenCodeEventMapper.MapPromptResult(result, _state);
+            // "cancelled" is then the answer to our own cancel, not to an interrupt.
+            map = () => _state.UsageLimit is { } limit && OpenCodeEventMapper.Str(result, "stopReason") == "cancelled" ? MapError(limit) : OpenCodeEventMapper.MapPromptResult(result, _state);
         }
         catch (AcpRpcException ex)
         {
-            var error = ex.Error with { Message = _redactor.Redact(ex.Error.Message) };
-            map = () => OpenCodeEventMapper.MapPromptError(error, _state, DateTimeOffset.UtcNow);
+            map = () => MapError(_state.UsageLimit ?? ex.Error);
         }
         catch (ProviderException ex)
         {
@@ -344,6 +408,8 @@ public sealed class OpenCodeSession : IAgentSession
             _turn = null;
         }
     }
+
+    private IEnumerable<AgentEvent> MapError(AcpError e) => OpenCodeEventMapper.MapPromptError(e with { Message = _redactor.Redact(e.Message) }, _state, DateTimeOffset.UtcNow);
 
     /// <summary>Redacts before cutting, so that no part of a secret survives at the cut.</summary>
     private string Clip(string s, int length) => _redactor.Redact(s) is var r && r.Length > length ? r[..length] + "…" : r;

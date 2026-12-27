@@ -17,6 +17,8 @@ public sealed class OpenCodeMapperState
     public bool InterruptRequested { get; set; }
     /// <summary>Summary of a request the host rejected in this turn. OpenCode ends the turn as "cancelled" after a rejection.</summary>
     public string? RejectedSummary { get; set; }
+    /// <summary>The 429 of the endpoint that OpenCode wants to wait out in this turn. Not set once the user has interrupted the turn.</summary>
+    public AcpError? UsageLimit { get; set; }
 
     internal sealed class ToolCall { public string Name = "", Kind = "", Input = "{}"; public bool Started; }
     /// <summary>Later updates of a call leave out its name and kind.</summary>
@@ -25,7 +27,7 @@ public sealed class OpenCodeMapperState
 
     internal void EndTurn()
     {
-        LastAgentMessage = ""; InterruptRequested = false; RejectedSummary = null;
+        LastAgentMessage = ""; InterruptRequested = false; RejectedSummary = null; UsageLimit = null;
         CostBaseline = CostUsd ?? CostBaseline; CostUsd = null;
         Tools.Clear(); Messages.Clear();
     }
@@ -75,6 +77,12 @@ public static class OpenCodeEventMapper
                 }
             case "usage_update":
                 if (Prop(Prop(update, "cost"), "amount") is { ValueKind: JsonValueKind.Number } amount && amount.TryGetDecimal(out var cost)) s.CostUsd = cost;
+                break;
+            case "session_info_update":
+                // OpenCode retries a rate limit by itself, after as long as the endpoint asks for, and reports only this notice.
+                var error = Prop(Prop(Prop(update, "_meta"), "opencode/retry"), "error");
+                if (!s.InterruptRequested && Long(error, "status") == 429)
+                    s.UsageLimit ??= new AcpError(0, Str(error, "message") is { Length: > 0 } message ? message : "Too many requests", Str(error, "type"), 429, Long(error, "retryAfterMs"));
                 break;
         }
     }

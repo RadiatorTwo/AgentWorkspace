@@ -35,11 +35,22 @@ public class OpenCodePolicyTests
         Assert.False(config["providers"]!["custom_m"]!.AsObject().ContainsKey("models"));
     }
 
+    private static string[] Rules(JsonObject config) => [.. config["agents"]!["build"]!["permissions"]!.AsArray().Select(r => $"{r!["effect"]} {r["action"]} {r["resource"]}")];
+
     [Fact]
-    public void Config_forces_ask_and_denies_what_the_policy_denies()
+    public void Config_denies_every_tool_but_the_listed_ones_which_ask()
+    {
+        string[] expected = ["deny * *", "ask read *", "ask glob *", "ask grep *", "ask edit *", "ask shell *", "ask webfetch *", "ask websearch *", "ask skill *", "ask question *", "ask todowrite *", "ask external_directory *"];
+        var config = OpenCodeConfig.Build(null, PermissionPolicy.Writer);
+        Assert.Equal(expected, Rules(config));
+        Assert.Equal("""["-opencode.tools"]""", config["plugins"]!.ToJsonString());
+        Assert.Equal([.. expected, "ask orchestrator_* *"], Rules(OpenCodeConfig.Build(null, PermissionPolicy.Coordinator, "orchestrator")));
+    }
+
+    [Fact]
+    public void Config_denies_what_the_policy_denies()
     {
         var config = OpenCodeConfig.Build(null, PermissionPolicy.ReadOnly);
-        Assert.Equal("""[{"action":"*","resource":"*","effect":"ask"}]""", config["agents"]!["build"]!["permissions"]!.ToJsonString());
         Assert.Equal(["edit:*", "shell:*", "webfetch:*", "websearch:*", "subagent:*"], Resources(config));
         Assert.Contains("subagent:*", Resources(OpenCodeConfig.Build(null, PermissionPolicy.Writer)));
         Assert.All(config["policies"]!.AsArray(), e => { Assert.Equal("tool.use", (string?)e!["action"]); Assert.Equal("deny", (string?)e["effect"]); });
@@ -68,6 +79,8 @@ public class OpenCodePolicyTests
     [InlineData("fetch", "webfetch", "", PermissionCategory.Network, PermissionLevel.Deny)]
     [InlineData("other", "websearch", "", PermissionCategory.Network, PermissionLevel.Deny)]
     [InlineData("other", "fastsh_run", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("other", "execute", "", PermissionCategory.Commands, PermissionLevel.Deny)]
+    [InlineData("other", "opencode_worktree_remove", "", PermissionCategory.Commands, PermissionLevel.Deny)]
     [InlineData("search", "context7_resolve_library_id", "", PermissionCategory.Commands, PermissionLevel.Deny)]
     [InlineData("read", "files_read", "", PermissionCategory.Commands, PermissionLevel.Deny)]
     [InlineData("execute", "box_shell", "dotnet test", PermissionCategory.Commands, PermissionLevel.Deny)]
