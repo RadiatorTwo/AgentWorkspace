@@ -10,6 +10,7 @@ namespace AgentWorkspace.IntegrationTests.Support;
 
 /// <summary>
 /// The adapter with the real <c>opencode</c>, a fake endpoint and temporary directories. Skips the test when OpenCode is not installed.
+/// OpenCode's own data, configuration, cache and state live in a temporary directory too, so a test neither reads nor changes the user's.
 /// Disposing it ends every process it started and deletes the directories.
 /// </summary>
 public sealed class OpenCodeFixture : IAsyncDisposable
@@ -24,6 +25,8 @@ public sealed class OpenCodeFixture : IAsyncDisposable
     public string Extra { get; }
     public string Outside { get; }
     public string ConfigDirectory { get; }
+    /// <summary>Holds what OpenCode would otherwise keep in the user's profile, among it its session database.</summary>
+    public string OpenCodeHome { get; }
     /// <summary>Runs before each process starts, for example to tamper with its config file.</summary>
     public Action<ProcessHostOptions>? BeforeStart { get; set; }
 
@@ -35,7 +38,7 @@ public sealed class OpenCodeFixture : IAsyncDisposable
         _root = Path.Combine(Path.GetTempPath(), "aw-it", "opencode-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(_root);
         _root = PathCanonicalizer.Canonicalize(_root);
-        (Work, Extra, Outside, ConfigDirectory) = (Dir("work"), Dir("extra"), Dir("outside"), Dir("config"));
+        (Work, Extra, Outside, ConfigDirectory, OpenCodeHome) = (Dir("work"), Dir("extra"), Dir("outside"), Dir("config"), Dir("opencode-home"));
     }
 
     private string Dir(string name) => Directory.CreateDirectory(Path.Combine(_root, name)).FullName;
@@ -57,6 +60,9 @@ public sealed class OpenCodeFixture : IAsyncDisposable
     public OpenCodeProvider Provider(bool custom = true, params string[] typedModels) => new(new OpenCodeProviderOptions { ConfigDirectory = ConfigDirectory }, new SecretRedactor(),
         custom ? new OpenCodeEndpoint(EndpointId, "Fake", Fake.BaseUrl, FakeOpenAiEndpoint.Key, typedModels) : null, transportFactory: o =>
         {
+            var environment = new Dictionary<string, string?>(o.Environment);
+            foreach (var name in new[] { "DATA", "CONFIG", "CACHE", "STATE" }) environment[$"XDG_{name}_HOME"] = Path.Combine(OpenCodeHome, name.ToLowerInvariant());
+            o = new ProcessHostOptions { Executable = o.Executable, Arguments = o.Arguments, WorkingDirectory = o.WorkingDirectory, Environment = environment, MaxLineLength = o.MaxLineLength };
             BeforeStart?.Invoke(o);
             var transport = new RecordingTransport(new ProcessLineTransport(ProcessHost.Start(o)), line => RewriteSent?.Invoke(line) ?? line);
             lock (_transports) _transports.Add(transport);

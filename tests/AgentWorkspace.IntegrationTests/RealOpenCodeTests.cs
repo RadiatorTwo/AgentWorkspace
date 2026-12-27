@@ -12,7 +12,7 @@ namespace AgentWorkspace.IntegrationTests;
 
 /// <summary>
 /// The OpenCode adapter against the REAL <c>opencode</c> and a fake model on localhost, so they cost nothing and run whenever OpenCode is installed.
-/// Each start leaves a session in the user's OpenCode history.
+/// The fixture gives OpenCode its own data directory, so the sessions do not show up in the user's history.
 /// </summary>
 public class RealOpenCodeTests
 {
@@ -55,7 +55,26 @@ public class RealOpenCodeTests
         Assert.All(ev.OfType<ApprovalAutoResolved>(), a => Assert.Equal(ApprovalDecision.Deny, a.Decision));
         // Both calls were made and failed, so the test did not pass for want of an attempt.
         Assert.Equal(["execute", "opencode_session_create"], ev.OfType<ToolCallCompleted>().Where(t => t.IsError).Select(t => t.ToolName));
-        Assert.DoesNotContain(Tools(f.Fake.AgentRequests[0]), t => t == "execute" || t.StartsWith("opencode_", StringComparison.Ordinal));
+        var offered = Tools(f.Fake.AgentRequests[0]);
+        Assert.DoesNotContain("execute", offered);
+        // The only one of OpenCode's tools for managing itself that is left; see the next test.
+        Assert.DoesNotContain(offered, t => t.StartsWith("opencode_", StringComparison.Ordinal) && t != "opencode_worktree_remove");
+    }
+
+    [Fact]
+    public async Task Worktree_removal_which_opencode_treats_as_an_edit_is_rejected_by_the_host()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        var tree = Path.Combine(f.Extra, "wt");
+        await f.GitAsync("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-m", "x");
+        await f.GitAsync("worktree", "add", tree);
+        // Writer allows edits, so only the unknown tool name keeps this request from being allowed.
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer) with { AdditionalDirectories = [f.Extra] });
+        f.Fake.Enqueue(Call("opencode_worktree_remove", ("directory", tree)));
+        var ev = await RunAsync(s, "go");
+        var answer = Assert.Single(ev.OfType<ApprovalAutoResolved>());
+        Assert.Equal(("opencode_worktree_remove", ApprovalDecision.Deny), (answer.ToolName, answer.Decision));
+        Assert.True(Directory.Exists(tree), f.Describe(ev));
     }
 
     private sealed class McpHandler : IMcpToolHandler

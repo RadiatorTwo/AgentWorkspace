@@ -14,8 +14,8 @@ public sealed record OpenCodeEndpoint(string Id, string Name, string BaseUrl, st
 /// <summary>Generates the per-session config file named in OPENCODE_CONFIG. It holds no secret.</summary>
 public static class OpenCodeConfig
 {
-    /// <summary>The permission actions a managed session may use at all; each one asks the host. "edit" covers the write and patch tools.</summary>
-    private static readonly string[] AskedActions = ["read", "glob", "grep", "edit", "shell", "webfetch", "websearch", "skill", "question", "todowrite", "external_directory"];
+    /// <summary>The permission actions a managed session may use at all; each one asks the host. "edit" covers the write and patch tools, "orchestrator_*" the tools of the host's MCP server.</summary>
+    private static readonly string[] AskedActions = ["read", "glob", "grep", "edit", "shell", "webfetch", "websearch", "skill", "question", "todowrite", "external_directory", "orchestrator_*"];
 
     /// <summary>Environment variable that carries the endpoint's key.</summary>
     public static string KeyVariable(string endpointId) =>
@@ -23,18 +23,14 @@ public static class OpenCodeConfig
 
     /// <param name="endpoint">Null for the built-in provider, which uses the user's own OpenCode configuration.</param>
     /// <param name="policy">Null for status checks and model listing, which run no tools.</param>
-    /// <param name="orchestratorMcpName">Name of the attached orchestrator MCP server; null when the session has none.</param>
-    public static JsonObject Build(OpenCodeEndpoint? endpoint, PermissionPolicy? policy, string? orchestratorMcpName = null)
+    public static JsonObject Build(OpenCodeEndpoint? endpoint, PermissionPolicy? policy)
     {
         var config = new JsonObject();
         if (policy != null)
         {
             // Set on the build agent: agent rules are applied last, so an allow-all rule in the project's opencode.json does not win.
             // Everything else is denied, above all "execute" (Code Mode): its scripts can start sessions under agents that do not ask. Without it OpenCode offers MCP tools under their own names.
-            IEnumerable<string> asked = orchestratorMcpName == null ? AskedActions : [.. AskedActions, orchestratorMcpName + "_*"];
-            config["agents"] = new JsonObject { ["build"] = new JsonObject { ["permissions"] = new JsonArray([Rule("*", "*", "deny"), .. asked.Select(a => Rule(a, "*", "ask"))]) } };
-            // OpenCode's tools for managing itself. Its worktree_remove checks the "edit" action, so no permission or policy entry can deny it without denying edits.
-            config["plugins"] = new JsonArray("-opencode.tools");
+            config["agents"] = new JsonObject { ["build"] = new JsonObject { ["permissions"] = new JsonArray([Rule("*", "*", "deny"), .. AskedActions.Select(a => Rule(a, "*", "ask"))]) } };
             config["policies"] = new JsonArray([.. OpenCodePolicy.DeniedResources(policy).Select(r => Rule("tool.use", r, "deny"))]);
         }
         if (endpoint != null)

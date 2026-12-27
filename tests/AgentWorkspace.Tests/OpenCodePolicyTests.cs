@@ -40,11 +40,8 @@ public class OpenCodePolicyTests
     [Fact]
     public void Config_denies_every_tool_but_the_listed_ones_which_ask()
     {
-        string[] expected = ["deny * *", "ask read *", "ask glob *", "ask grep *", "ask edit *", "ask shell *", "ask webfetch *", "ask websearch *", "ask skill *", "ask question *", "ask todowrite *", "ask external_directory *"];
-        var config = OpenCodeConfig.Build(null, PermissionPolicy.Writer);
-        Assert.Equal(expected, Rules(config));
-        Assert.Equal("""["-opencode.tools"]""", config["plugins"]!.ToJsonString());
-        Assert.Equal([.. expected, "ask orchestrator_* *"], Rules(OpenCodeConfig.Build(null, PermissionPolicy.Coordinator, "orchestrator")));
+        string[] expected = ["deny * *", "ask read *", "ask glob *", "ask grep *", "ask edit *", "ask shell *", "ask webfetch *", "ask websearch *", "ask skill *", "ask question *", "ask todowrite *", "ask external_directory *", "ask orchestrator_* *"];
+        foreach (var policy in new[] { PermissionPolicy.ReadOnly, PermissionPolicy.Writer, PermissionPolicy.Coordinator }) Assert.Equal(expected, Rules(OpenCodeConfig.Build(null, policy)));
     }
 
     [Fact]
