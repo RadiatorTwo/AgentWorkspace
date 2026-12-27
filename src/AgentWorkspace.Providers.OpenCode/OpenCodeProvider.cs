@@ -40,7 +40,7 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
 
     public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);
 
-    /// <summary>Starts <c>opencode acp</c> with its own config file. The caller deletes the file after disposing the process.</summary>
+    /// <summary>Starts <c>opencode acp</c> with its own config file. <paramref name="name"/> must be unique per process. The caller deletes the file after disposing the process.</summary>
     private (AcpRpc Rpc, string ConfigPath) StartServer(string cwd, string name, PermissionPolicy? policy)
     {
         var exe = ExecutableResolver.Resolve(options.ExecutablePath)
@@ -123,7 +123,8 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         if (!Directory.Exists(o.WorkingDirectory)) throw new ProviderException(ProviderErrorKind.Other, $"Working directory does not exist: {o.WorkingDirectory}");
         if (OpenCodeSession.Orchestrator(o) is { } mcp) (redactor as SecretRedactor)?.Register(mcp.BearerToken);
         var model = endpoint == null || o.Model.Length == 0 ? o.Model : $"{endpoint.Id}/{o.Model}";
-        var (rpc, configPath) = StartServer(o.WorkingDirectory, o.LocalSessionId, o.Permissions);
+        // Processes of one session can overlap (a restart while the old one closes). Each needs its own file: without it OpenCode would not ask for permission.
+        var (rpc, configPath) = StartServer(o.WorkingDirectory, $"{o.LocalSessionId}-{Guid.NewGuid():N}", o.Permissions);
         try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, redactor, ct).ConfigureAwait(false); }
         catch
         {

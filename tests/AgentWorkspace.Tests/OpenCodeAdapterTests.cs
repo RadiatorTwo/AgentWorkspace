@@ -407,7 +407,8 @@ public class OpenCodeAdapterTests
             Assert.Equal(Dir, started.WorkingDirectory);
             Assert.Equal(Key, started.Environment["AGENTWORKSPACE_KEY_CUSTOM_M"]);
             file = started.Environment["OPENCODE_CONFIG"]!;
-            Assert.Equal(Path.Combine(configs, "local-1.json"), file);
+            Assert.Equal(configs, Path.GetDirectoryName(file));
+            Assert.StartsWith("local-1", Path.GetFileName(file));
             var config = await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken);
             Assert.DoesNotContain(Key, config);
             Assert.Contains("\"ask\"", config);
@@ -417,6 +418,34 @@ public class OpenCodeAdapterTests
             Assert.False(started.Environment.ContainsKey("OPENCODE_CONFIG_DIR"));
         }
         Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task Processes_of_the_same_session_do_not_share_a_config_file()
+    {
+        // A closing session and its restart overlap; so can two starts.
+        var ct = TestContext.Current.CancellationToken;
+        var configs = TestHost.NewDir("opencode-configs");
+        var files = new List<string>();
+        Task<IAgentSession> StartAsync(FakeOpenCode server) =>
+            Provider(server, configDirectory: configs, onStart: o => files.Add(o.Environment["OPENCODE_CONFIG"]!)).StartSessionAsync(Opts(), ct);
+        var first = await StartAsync(new FakeOpenCode());
+        await using var second = await StartAsync(new FakeOpenCode());
+        Assert.NotEqual(files[0], files[1]);
+        await first.DisposeAsync();
+        Assert.Equal([files[1]], Directory.GetFiles(configs));
+    }
+
+    [Fact]
+    public async Task Failed_start_leaves_the_config_file_of_a_running_process_alone()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var configs = TestHost.NewDir("opencode-configs");
+        string? file = null;
+        await using var running = await Provider(new FakeOpenCode(), configDirectory: configs, onStart: o => file = o.Environment["OPENCODE_CONFIG"]).StartSessionAsync(Opts(), ct);
+        var failing = new FakeOpenCode { FailNewSession = """{"code":-32000,"message":"Authentication required"}""" };
+        await Assert.ThrowsAsync<ProviderException>(() => Provider(failing, configDirectory: configs).StartSessionAsync(Opts(), ct));
+        Assert.Equal([file!], Directory.GetFiles(configs));
     }
 
     [Fact]
