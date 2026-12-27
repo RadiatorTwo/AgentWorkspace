@@ -1,0 +1,50 @@
+using System.Text.Json.Nodes;
+using AgentWorkspace.Core.Permissions;
+
+namespace AgentWorkspace.Providers.OpenCode;
+
+/// <summary>An OpenAI-compatible endpoint with its decrypted key. The key only ever goes into the child process environment.</summary>
+public sealed record OpenCodeEndpoint(string Id, string Name, string BaseUrl, string ApiKey, IReadOnlyList<string> Models);
+
+/// <summary>Generates the per-session config file named in OPENCODE_CONFIG. It holds no secret.</summary>
+public static class OpenCodeConfig
+{
+    /// <summary>Environment variable that carries the endpoint's key.</summary>
+    public static string KeyVariable(string endpointId) =>
+        "AGENTWORKSPACE_KEY_" + string.Concat(endpointId.ToUpperInvariant().Select(c => char.IsAsciiLetterUpper(c) || char.IsAsciiDigit(c) ? c : '_'));
+
+    /// <param name="endpoint">Null for the built-in provider, which uses the user's own OpenCode configuration.</param>
+    /// <param name="policy">Null for status checks and model listing, which run no tools.</param>
+    public static JsonObject Build(OpenCodeEndpoint? endpoint, PermissionPolicy? policy)
+    {
+        var config = new JsonObject();
+        if (policy != null)
+        {
+            // Set on the build agent: agent rules are applied last, so an allow-all rule in the project's opencode.json does not win.
+            config["agents"] = new JsonObject { ["build"] = new JsonObject { ["permissions"] = new JsonArray(Rule("*", "*", "ask")) } };
+            var denied = OpenCodePolicy.DeniedResources(policy);
+            if (denied.Count > 0) config["policies"] = new JsonArray([.. denied.Select(r => Rule("tool.use", r, "deny"))]);
+        }
+        if (endpoint != null)
+        {
+            var provider = new JsonObject
+            {
+                ["name"] = endpoint.Name,
+                ["env"] = new JsonArray(KeyVariable(endpoint.Id)),
+                ["package"] = "@opencode/ai/providers/openai-compatible",
+                ["settings"] = new JsonObject { ["baseURL"] = endpoint.BaseUrl },
+                ["discovery"] = new JsonObject { ["format"] = "openai" },
+            };
+            if (endpoint.Models.Count > 0)
+            {
+                var models = new JsonObject();
+                foreach (var id in endpoint.Models) models[id] = new JsonObject { ["name"] = id };
+                provider["models"] = models;
+            }
+            config["providers"] = new JsonObject { [endpoint.Id] = provider };
+        }
+        return config;
+    }
+
+    private static JsonObject Rule(string action, string resource, string effect) => new() { ["action"] = action, ["resource"] = resource, ["effect"] = effect };
+}

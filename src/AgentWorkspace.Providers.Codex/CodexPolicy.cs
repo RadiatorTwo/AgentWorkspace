@@ -1,9 +1,8 @@
-using System.Text.RegularExpressions;
 using AgentWorkspace.Core.Permissions;
 
 namespace AgentWorkspace.Providers.Codex;
 
-public static partial class CodexPolicy
+public static class CodexPolicy
 {
     public static string SandboxMode(PermissionPolicy p) => p.Write == PermissionLevel.Deny ? "read-only" : "workspace-write";
     /// <summary>"untrusted": every command that is not a known-safe read prompts the host. "on-request": sandboxed commands run; leaving the sandbox prompts.</summary>
@@ -45,15 +44,12 @@ public static partial class CodexPolicy
     {
         // Under on-request, a prompt means the command wants to leave the sandbox: never auto-allow.
         var level = p.Commands == PermissionLevel.Allow ? PermissionLevel.Ask : p.Commands;
-        if (GitPush().IsMatch(command)) return new(PermissionCategory.GitPush, PermissionPolicy.Min(level, p.GitPush), "git push");
-        if (GitCommit().IsMatch(command)) return new(PermissionCategory.GitCommit, PermissionPolicy.Min(level, p.GitCommit), "git commit");
+        if (GitCommandPatterns.Push().IsMatch(command)) return new(PermissionCategory.GitPush, PermissionPolicy.Min(level, p.GitPush), "git push");
+        if (GitCommandPatterns.Commit().IsMatch(command)) return new(PermissionCategory.GitCommit, PermissionPolicy.Min(level, p.GitCommit), "git commit");
         return new(PermissionCategory.Commands, level, p.Commands == PermissionLevel.Allow ? "command requests to run outside the sandbox" : "shell command");
     }
 
     public static Decision ClassifyFileChange(PermissionPolicy p) =>
         // A file-change prompt appears when the sandbox would not permit the change by itself.
         new(PermissionCategory.Write, p.Write == PermissionLevel.Allow ? PermissionPolicy.Min(PermissionLevel.Ask, p.ExternalDirectories == PermissionLevel.Deny ? PermissionLevel.Deny : PermissionLevel.Ask) : p.Write, "file change outside sandbox permissions");
-
-    [GeneratedRegex(@"(?i)\bgit\b[^|;&\n]*\bpush\b")] private static partial Regex GitPush();
-    [GeneratedRegex(@"(?i)\bgit\b[^|;&\n]*\b(commit|merge|rebase|cherry-pick|revert|tag|reset)\b")] private static partial Regex GitCommit();
 }
