@@ -17,6 +17,8 @@ public sealed partial class ChatView : UserControl
         InitializeComponent();
         InputBox.AddHandler(KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         Scroll.ScrollChanged += OnScrollChanged;
+        // The last rows get their real height only when they are shown, which can move the end further down: go there as well.
+        Scroll.AddHandler(ChatItemsPanel.JumpedToEndEvent, (_, _) => { _stick = true; OnContentGrew(); });
     }
 
     protected override void OnDataContextChanged(EventArgs e)

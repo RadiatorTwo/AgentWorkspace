@@ -19,7 +19,10 @@ using AgentWorkspace.Providers.OpenCode;
 using AgentWorkspace.Tests.Support;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
@@ -407,6 +410,90 @@ public class DesktopTests(HeadlessFixture ui)
         Assert.Equal(100_000 - OutputViewModel.MaxLines, vm.Output.DroppedLines);
         for (var i = 0; i < 2000; i++) vm.Activity.Add(DateTimeOffset.UtcNow, "x", "event " + i);
         Assert.Equal(ActivityViewModel.MaxItems, vm.Activity.Items.Count);
+    });
+
+    [Fact]
+    public Task Chat_with_very_different_row_heights_scrolls_steadily_to_its_end() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm; var s = shell.S;
+        var project = (await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-uneven")))!;
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project.Id && vm.TeamAgents.Count > 0);
+        var agent = vm.TeamAgents.First(a => !a.IsCoordinator).Agent;
+        var session = await s.Engine.CreateSessionAsync(project, agent, SessionKind.Direct, "Uneven rows");
+        var start = DateTimeOffset.UtcNow.AddHours(-1);
+        var random = new Random(7);
+        for (var i = 0; i < 400; i++)
+        {
+            // long runs of folded one-line rows between answers that are several screens high
+            var tall = i % 25 is 0 or 1 || i > 394;
+            await s.Sessions.AppendMessageAsync(new ChatMessage { Id = Ids.New("msg"), SessionId = session.Id, Role = MessageRole.Assistant, Kind = tall ? "message" : "reasoning", CreatedAt = start.AddSeconds(i),
+                Text = tall ? string.Join("\n\n", Enumerable.Range(0, random.Next(10, 90)).Select(n => $"Paragraph {n} of answer {i}.")) : $"Thought {i}" });
+        }
+        await vm.OpenSessionAsync(session);
+        await HeadlessFixture.Until(() => vm.SelectedChat is { IsLoaded: true }, what: "chat load");
+        await Task.Delay(400);
+        var view = shell.Window.GetVisualDescendants().OfType<ChatView>().Single();
+        var scroll = view.GetVisualDescendants().OfType<ScrollViewer>().First(x => x.Name == "Scroll");
+        var last = vm.SelectedChat!.Items[^1];
+        var log = new System.Text.StringBuilder();
+        void Trace(string what) => log.AppendLine(FormattableString.Invariant($"{what}: offset {scroll.Offset.Y:F0} extent {scroll.Extent.Height:F0} thumb {ThumbMid():F0} end-visible {EndVisible()}"));
+        bool EndVisible() => view.GetVisualDescendants().OfType<ContentPresenter>().Any(c => c.DataContext == last && c.IsEffectivelyVisible && c.TranslatePoint(new Point(0, c.Bounds.Height), scroll) is { } b && b.Y > 0 && b.Y <= scroll.Viewport.Height + 20);
+        var bar = scroll.GetVisualDescendants().OfType<ScrollBar>().Single(b => b.Orientation == Avalonia.Layout.Orientation.Vertical && b.TemplatedParent == scroll);
+        var thumb = bar.GetVisualDescendants().OfType<Thumb>().Single();
+        Point At(double y) => bar.TranslatePoint(new Point(bar.Bounds.Width / 2, y), shell.Window)!.Value;
+        double ThumbMid() => thumb.TranslatePoint(new Point(0, thumb.Bounds.Height / 2), bar)!.Value.Y;
+        // the row at the top of the viewport and where it is, to tell real movement from a mere change of the numbers
+        (int Index, double Y) TopRow() => view.GetVisualDescendants().OfType<ContentPresenter>().Where(c => c.DataContext is ChatItem && c.GetVisualParent() is VirtualizingPanel)
+            .Select(c => (vm.SelectedChat.Items.IndexOf((ChatItem)c.DataContext!), c.TranslatePoint(default, scroll)!.Value.Y, c.Bounds.Height)).Where(r => r.Y + r.Height > 0).Select(r => (r.Item1, r.Y)).Min();
+        Trace("open");
+        Assert.True(EndVisible(), log.ToString());
+
+        // up with the wheel through rows whose height is not known yet: the content moves by the wheel step, never more
+        var middle = scroll.TranslatePoint(new Point(scroll.Bounds.Width / 2, scroll.Bounds.Height / 2), shell.Window)!.Value;
+        for (var i = 0; i < 150; i++)
+        {
+            var before = TopRow();
+            shell.Window.MouseWheel(middle, new Vector(0, 3)); await Task.Delay(5);
+            var after = TopRow();
+            Trace($"up {i} row {after}");
+            Assert.True(after.Index <= before.Index, log.ToString());
+            if (after.Index == before.Index) Assert.True(Math.Abs(after.Y - before.Y - 150) < 2, log.ToString());
+        }
+
+        // pulling the scroll bar down: it stays under the pointer and arrives at the end
+        scroll.ScrollToHome(); await Task.Delay(100); Trace("home");
+        var y = ThumbMid();
+        shell.Window.MouseMove(At(y)); shell.Window.MouseDown(At(y), MouseButton.Left);
+        while (y < bar.Bounds.Height + 40)
+        {
+            y += 8; shell.Window.MouseMove(At(y)); await Task.Delay(15);
+            Trace(FormattableString.Invariant($"pointer {y:F0}"));
+            if (y < bar.Bounds.Height - 40) Assert.True(Math.Abs(ThumbMid() - y) < 40, log.ToString());
+        }
+        shell.Window.MouseUp(At(y), MouseButton.Left); await Task.Delay(100); Trace("released");
+        Assert.True(EndVisible(), log.ToString());
+
+        // one jump from the top to the end
+        scroll.ScrollToHome(); await Task.Delay(100); scroll.ScrollToEnd(); await Task.Delay(100); Trace("end");
+        Assert.True(EndVisible(), log.ToString());
+
+        // while older messages are read, trimming the start and appending at the end leaves them where they are
+        scroll.Offset = new Vector(0, scroll.Extent.Height / 2); await Task.Delay(100);
+        var items = vm.SelectedChat.Items; var reading = TopRow(); Trace("reading");
+        for (var i = 0; i < 40; i++) items.RemoveAt(0);
+        for (var i = 0; i < 5; i++) items.Insert(items.Count - 1, new MessageItem { Author = "x", Role = MessageRole.Assistant, Kind = "message", Text = "New message" });
+        await Task.Delay(100); Trace("trimmed");
+        Assert.Equal(reading.Index - 40, TopRow().Index); Assert.Equal(reading.Y, TopRow().Y, 1.0);
+
+        // down with the wheel: the scroll bar never moves back up
+        for (var i = 0; i < 1000 && !EndVisible(); i++)
+        {
+            var before = ThumbMid();
+            shell.Window.MouseWheel(middle, new Vector(0, -3)); await Task.Delay(3); Trace("down " + i);
+            Assert.True(ThumbMid() > before - 3, log.ToString());
+        }
+        Assert.True(EndVisible(), log.ToString());
     });
 
     [Fact]
