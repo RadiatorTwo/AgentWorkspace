@@ -25,7 +25,7 @@ public static class OpenCodePolicy
     {
         const string denied = "OpenCode policy entry denies the tool; the host also rejects the request.";
         const string hostOnly = "The host rejects the request; OpenCode itself has no rule for this category.";
-        const string gated = "OpenCode asks the host before every action; the host answers from this policy. A project opencode.json that redefines the build agent's permissions may weaken this.";
+        const string gated = "OpenCode asks the host before every action; the host answers from this policy.";
         EffectivePermission Item(PermissionCategory c) => p.Get(c) == PermissionLevel.Deny
             ? new(c, PermissionLevel.Deny, PermissionLevel.Deny, EnforcementKind.Enforced, denied)
             : new(c, p.Get(c), p.Get(c), EnforcementKind.ApprovalGated, gated);

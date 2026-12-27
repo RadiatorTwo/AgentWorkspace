@@ -388,7 +388,7 @@ public sealed class OpenCodeSession : IAgentSession
     }
 
     /// <summary>
-    /// Keeps OpenCode from reading the prompt as a slash command: a command file in the project can run shell commands and switch the agent without asking.
+    /// Keeps OpenCode from reading the prompt as a slash command: a command file can run shell commands and switch the agent without asking.
     /// OpenCode ignores leading white space as JavaScript's trim does, which counts U+FEFF as well.
     /// </summary>
     private static string AsText(string prompt) => prompt.FirstOrDefault(c => !char.IsWhiteSpace(c) && c != '\uFEFF') == '/' ? "Message:\n" + prompt : prompt;

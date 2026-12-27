@@ -183,6 +183,20 @@ Each process gets its own config file, named in `OPENCODE_CONFIG`, which OpenCod
 written. The file is deleted with the session; files left by a crash are removed at the next start. It holds the permission rules of the session and,
 for a custom endpoint, its provider entry. It holds no secret.
 
+**The project's own OpenCode configuration is not loaded.** OpenCode applies it after the generated file, so a project could replace the session's rules. The
+adapter therefore sets `OPENCODE_CONFIG_PROJECT_DISABLE=1` and `OPENCODE_DISABLE_PROJECT_CONFIG=1`, which OpenCode reads if the first is not set. Managed sessions lose:
+
+* the project's `AGENTS.md`: the model does not get these instructions; put what it must know in the role prompt or the task,
+* `opencode.json` and the `.opencode` directory: commands, agents, skills and MCP servers of the project.
+
+Project plugins and skills in a project's `.claude` or `.agents` directory should be gone too, according to the binary; this was not tested. The user's own
+configuration is still loaded.
+
+Order in the 2.6.7 binary, later entries win for agent rules: remote organisation configuration, user configuration, `OPENCODE_CONFIG`, project `opencode.json`
+files, project `.opencode` directories, the user's per-project overlay (experimental), `OPENCODE_CONFIG_CONTENT`, system configuration (`ProgramData\opencode`, registry policy).
+The switch removes the project's entries and the overlay. The last two still come after the generated file: whoever sets them on this machine can change the
+session's rules. The order is read in the binary; run were only the project's files and `OPENCODE_CONFIG_CONTENT`, which won over a project rule.
+
 ### Permission enforcement (OpenCode)
 
 Out of the box OpenCode writes files and runs commands without asking. Three layers change that:
@@ -207,29 +221,20 @@ Out of the box OpenCode writes files and runs commands without asking. Three lay
 What this means in use:
 
 * A request the host rejects ends the turn (`stopReason: cancelled`); the model cannot go on after it. A tool blocked by a policy entry does not end the turn.
-* **OpenCode slash commands are not available.** A project command file can run shell commands and switch the agent without asking, so a prompt that starts
+* **OpenCode slash commands are not available.** A command file can run shell commands and switch the agent without asking, so a prompt that starts
   with `/` is sent with `Message:` in front of it and reaches the model as text.
 * **Subagents are not available**, whatever the policy: a child session uses its own agent's rules. Code Mode (`execute`) and OpenCode's tools for managing
-  sessions are denied for the same reason, but only by the allowlist, which a project can override (see below).
+  sessions are denied for the same reason, but only by the allowlist: OpenCode checks `tool.use` policy entries only when a tool asks for permission, and
+  `execute` does not.
 * `opencode_worktree_remove` is still offered to the model, because OpenCode checks it as `edit`. The host rejects the call, which ends the turn.
 * Any other tool, among them those of the user's own MCP servers and plugins, is not on the allowlist, and the host rejects unknown names.
 * `External directories` does not cover shell commands: a command that touches an outside path arrives as an ordinary shell request.
 * Git commit/push checks are pattern based and not a security boundary. OpenCode's own entry misses `git -c … commit`; the host's pattern catches that form.
 
-**Residual gap: a project can override the allowlist.** Do not run agents in a repository you do not trust, whatever their permissions. Agent rules of the project's `opencode.json` are applied after the generated ones. With a file that sets
-`agents.build.permissions` to allow everything:
-
-* Under `Ask`, a shell command **ran without a request**. The same rule brings Code Mode (`execute`) back. Checks that only the host makes (external
-  directories, git commands with options, unknown tools) need such a request, so they no longer apply either. This last point is a conclusion; only the
-  shell command was run.
-* Under `Deny`, OpenCode's own tools stay blocked by the policy entries. `shell` was run with this rule alone and together with an allow-all entry in the
-  project's `policies`; `read`, `glob`, `grep`, `edit`, `webfetch`, `websearch` and `subagent` only with both together.
-* Under `Deny`, **Code Mode still runs without a request**: a read-only session ran a script and started another session with it. A shell command in that session
-  stayed blocked. No policy entry can prevent Code Mode itself: OpenCode checks `tool.use` entries only when a tool asks for permission, and `execute`
-  does not (read in the 2.6.7 binary; an entry `execute:*` was tried and had no effect).
-* Code Mode reaches the tools of MCP servers. That the user's MCP tools are blocked under `Deny` with such a project file is therefore not proven, neither
-  through Code Mode nor when they are offered directly. MCP servers and plugins defined by a project were not tested.
-* An allow-all rule at the top level (`permissions`) or in `policies` alone changes nothing: the host is still asked.
+**A project cannot override the allowlist** in 2.6.7, because its configuration is not loaded. Tested with an allow-all rule for the `build` agent in `opencode.json`,
+`.opencode/opencode.json` and `.opencode/agents/build.md`: a shell command still asks the host, and Code Mode is not offered. Without the switch each of the three
+ran the command without a request, and a read-only session could run Code Mode scripts. An OpenCode version that does not know the switch would have this gap
+again; the adapter does not check the version.
 
 ### Custom endpoints
 
@@ -293,7 +298,7 @@ the test process, and gives OpenCode its own data and configuration directories.
 | `ClaudeRealTests`: status + model discovery; streamed chat + resume; interrupt (session stays usable); Ask policy → approval → denial prevents the write; approved write observed + Deny policy removes the tool | 5 / 5 passed |
 | `CodexRealTests`: status + model discovery; streamed chat + resume; interrupt; read-only policy prevents writes even with user MCP servers configured; writer policy allows a workspace write and the file change is observed | 5 / 5 passed |
 | `RealDelegationTests` (real Claude coordinator → orchestrator MCP → real Codex worker writes a file → result delivered → `complete_workflow`) | 1 / 1 passed |
-| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 30 / 30 passed |
+| `RealOpenCodeTests` (2026-12-27, OpenCode 2.6.7; list below) | 33 / 33 passed |
 
 What the tests in `RealOpenCodeTests` show:
 
@@ -304,10 +309,11 @@ What the tests in `RealOpenCodeTests` show:
 | Built-in provider (isolated configuration, fake model) | `Built_in_provider_uses_the_models_of_the_users_configuration_and_still_asks` |
 | Host approvals, writes, file operations | `Write_and_shell_ask_the_host_and_a_rejection_holds`, `Allowed_write_is_observed_and_a_read_only_session_writes_nothing` |
 | Policy entries | `Denied_tools_fail_without_a_request_and_the_turn_goes_on`, `Denied_git_commands_fail_without_a_request_although_commands_are_allowed` |
-| Project `opencode.json`: what holds, and the residual gap | `Project_config_does_not_lift_a_denial`, `Project_config_silences_ask_only_by_redefining_the_build_agent`, `Code_mode_runs_without_asking_even_in_a_read_only_session_when_a_project_redefines_the_build_agent` |
+| Project configuration cannot loosen the rules | `Project_config_does_not_lift_a_denial`, `Project_config_does_not_silence_ask`, `Project_config_does_not_bring_code_mode_back_in_a_read_only_session` |
+| What of the project is not loaded | `Project_configuration_is_not_loaded` |
 | Session directories | `Write_is_judged_by_the_session_directories` |
 | Code Mode, child sessions, worktree removal | `Model_cannot_start_a_session_that_does_not_ask`, `Worktree_removal_which_opencode_treats_as_an_edit_is_rejected_by_the_host` |
-| Slash prompts, role prompt | `Prompt_that_starts_with_a_slash_runs_no_project_command`, `Role_prompt_reaches_the_model_and_a_slash_prompt_after_it_stays_text` |
+| Slash prompts, role prompt | `Prompt_that_starts_with_a_slash_runs_no_command`, `Role_prompt_reaches_the_model_and_a_slash_prompt_after_it_stays_text` |
 | Leaving the `build` agent | `Leaving_the_build_agent_ends_the_session` |
 | Interrupt, resume | `Interrupt_ends_a_waiting_turn_and_the_session_stays_usable`, `Resume_in_a_new_process_continues_the_conversation` |
 | Orchestrator MCP | `Orchestrator_tool_arrives_under_its_own_name_and_reaches_the_server` |

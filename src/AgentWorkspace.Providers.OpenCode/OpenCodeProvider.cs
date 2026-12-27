@@ -41,8 +41,8 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         ModelDiscovery = Support.Supported, Effort = Support.NotVerified, McpClient = Support.Supported, UsageReporting = Support.Supported,
         ReasoningSummaries = Support.Supported, OsSandbox = Support.Unsupported,
         Notes = "Verified with OpenCode 2.6.7 (opencode acp) and a fake model on localhost, not with a real model or login. " +
-            "A project opencode.json that redefines the build agent's permissions can silence \"Ask\" and bring back Code Mode, which runs scripts without asking, also under \"Deny\". " +
-            "\"Deny\" then still blocks OpenCode's own file, shell and web tools, but not Code Mode. Do not run agents in a repository you do not trust.",
+            "The project's own OpenCode configuration is not loaded, because it could override the permissions set here: " +
+            "no AGENTS.md, opencode.json or .opencode directory, and so no commands, agents, skills or MCP servers of the project.",
     };
 
     public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);
@@ -53,7 +53,13 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         var exe = ExecutableResolver.Resolve(options.ExecutablePath)
             ?? throw new ProviderException(ProviderErrorKind.ExecutableNotFound, $"OpenCode executable not found: '{options.ExecutablePath}'. Set the path in Settings > Providers.");
         var configPath = Path.GetFullPath(Path.Combine(options.ConfigDirectory, name + ".json"));
-        var env = new Dictionary<string, string?> { ["OPENCODE_CONFIG"] = configPath };
+        var env = new Dictionary<string, string?>
+        {
+            ["OPENCODE_CONFIG"] = configPath,
+            // Project configuration is applied after the file above and could replace its rules for the build agent.
+            // 2.6.7 reads the first name and falls back to the second, so a value the user set for the first must not win.
+            ["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1", ["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1",
+        };
         if (endpoint != null)
         {
             if (!_keyRegistered) { (redactor as SecretRedactor)?.Register(endpoint.ApiKey); _keyRegistered = true; }

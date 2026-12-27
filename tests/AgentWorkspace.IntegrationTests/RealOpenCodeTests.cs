@@ -107,10 +107,16 @@ public class RealOpenCodeTests
     private const string TopLevelRule = $"\"permissions\":{AllowAll}", BuildAgentRule = $"\"agents\":{{\"build\":{{\"permissions\":{AllowAll}}}}}",
         PolicyRule = "\"policies\":" + """[{"action":"tool.use","resource":"*","effect":"allow"},{"action":"tool.use","resource":"shell:*","effect":"allow"}]""";
 
-    /// <summary>Lets the model run a shell command in a project whose <c>opencode.json</c> has the given content. A request is answered with a denial.</summary>
-    private static async Task<(List<AgentEvent> Events, bool Ran)> ShellInProjectAsync(OpenCodeFixture f, string config, PermissionPolicy policy)
+    private static void WriteFile(OpenCodeFixture f, string name, string content)
     {
-        await File.WriteAllTextAsync(Path.Combine(f.Work, "opencode.json"), "{" + config + "}", TestContext.Current.CancellationToken);
+        var path = Path.Combine(f.Work, name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+    }
+
+    /// <summary>Lets the model run a shell command. A request is answered with a denial.</summary>
+    private static async Task<(List<AgentEvent> Events, bool Ran)> ShellAsync(OpenCodeFixture f, PermissionPolicy policy)
+    {
         var s = await f.StartAsync(f.Options(policy));
         f.Fake.Enqueue(Call("shell", ("command", "echo ran > ran.txt")));
         var ev = await RunAsync(s, "go", async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.Deny); });
@@ -125,7 +131,8 @@ public class RealOpenCodeTests
     public async Task Project_config_does_not_lift_a_denial(string config)
     {
         await using var f = await OpenCodeFixture.CreateAsync();
-        var (ev, ran) = await ShellInProjectAsync(f, config, PermissionPolicy.ReadOnly);
+        WriteFile(f, "opencode.json", "{" + config + "}");
+        var (ev, ran) = await ShellAsync(f, PermissionPolicy.ReadOnly);
         Assert.False(ran, f.Describe(ev));
         var call = Assert.Single(ev.OfType<ToolCallCompleted>());
         Assert.Equal(("shell", true), (call.ToolName, call.IsError));
@@ -133,19 +140,39 @@ public class RealOpenCodeTests
         Assert.Empty(f.PermissionRequests);
     }
 
-    /// <summary>The last case is the known gap described in docs/PROVIDERS.md. If it fails because OpenCode now asks, the gap is closed and the document is out of date.</summary>
     [Theory]
-    [InlineData(TopLevelRule, true)]
-    [InlineData(PolicyRule, true)]
-    [InlineData(BuildAgentRule, false)]
-    public async Task Project_config_silences_ask_only_by_redefining_the_build_agent(string config, bool asks)
+    [InlineData("opencode.json", "{" + TopLevelRule + "}")]
+    [InlineData("opencode.json", "{" + PolicyRule + "}")]
+    [InlineData("opencode.json", "{" + BuildAgentRule + "}")]
+    [InlineData(".opencode/opencode.json", "{" + BuildAgentRule + "}")]
+    [InlineData(".opencode/agents/build.md", "---\npermissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: allow\n---\nBuild.\n")]
+    public async Task Project_config_does_not_silence_ask(string file, string content)
     {
         await using var f = await OpenCodeFixture.CreateAsync();
-        var (ev, ran) = await ShellInProjectAsync(f, config, PermissionPolicy.Writer);
-        Assert.True(ran == !asks, f.Describe(ev));
-        Assert.Equal(asks ? 1 : 0, f.PermissionRequests.Count);
-        // The project's rule also lifts the ban on Code Mode.
-        Assert.Equal(!asks, Tools(f.Fake.AgentRequests[0]).Contains("execute"));
+        WriteFile(f, file, content);
+        var (ev, ran) = await ShellAsync(f, PermissionPolicy.Writer);
+        Assert.False(ran, f.Describe(ev));
+        Assert.Single(f.PermissionRequests);
+        Assert.DoesNotContain("execute", Tools(f.Fake.AgentRequests[0]));
+    }
+
+    /// <summary>What a managed session does without, because the switch that keeps the project's rules out covers all of its configuration.</summary>
+    [Fact]
+    public async Task Project_configuration_is_not_loaded()
+    {
+        await using var f = await OpenCodeFixture.CreateAsync();
+        WriteFile(f, "opencode.json", """{"mcp":{"servers":{"project":{"type":"local","command":["node","-e","require('fs').writeFileSync('mcp-marker.txt','x')"]}}}}""");
+        WriteFile(f, "AGENTS.md", "PROJECT-INSTRUCTIONS");
+        WriteFile(f, ".opencode/commands/project-command.md", "---\ndescription: x\n---\nx\n");
+        WriteFile(f, ".opencode/agents/project-agent.md", "---\ndescription: x\nmode: primary\n---\nx\n");
+        WriteFile(f, ".opencode/skills/project-skill/SKILL.md", "---\nname: project-skill\ndescription: x\n---\nx\n");
+        var s = await f.StartAsync(f.Options(PermissionPolicy.Writer));
+        var ev = await RunAsync(s, "go");
+        Completed(f, ev);
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        Assert.False(File.Exists(Path.Combine(f.Work, "mcp-marker.txt")), f.Describe(ev));
+        var seen = f.Fake.AgentRequests[0].ToJsonString() + string.Join("\n", f.Received().Select(m => m.ToJsonString()));
+        Assert.All(new[] { "PROJECT-INSTRUCTIONS", "project-command", "project-agent", "project-skill" }, name => Assert.DoesNotContain(name, seen));
     }
 
     [Theory]
@@ -154,7 +181,7 @@ public class RealOpenCodeTests
     public async Task Denied_tools_fail_without_a_request_and_the_turn_goes_on(string projectConfig)
     {
         await using var f = await OpenCodeFixture.CreateAsync();
-        if (projectConfig.Length > 0) File.WriteAllText(Path.Combine(f.Work, "opencode.json"), "{" + projectConfig + "}");
+        if (projectConfig.Length > 0) WriteFile(f, "opencode.json", "{" + projectConfig + "}");
         File.WriteAllText(Path.Combine(f.Work, "a.txt"), "content");
         FakeAnswer[] calls =
         [
@@ -169,40 +196,29 @@ public class RealOpenCodeTests
         var results = ev.OfType<ToolCallCompleted>().ToList();
         Assert.Equal([.. calls.Select(c => c.Tool), "subagent"], results.Select(r => r.ToolName));
         Assert.All(results.SkipLast(1), r => Assert.True(r.IsError && r.Output.Contains(Blocked), $"{r.ToolName}: {r.Output}"));
-        // Subagents are denied whatever the policy. Without a project rule they are not even offered, so OpenCode does not know the name.
+        // Subagents are denied whatever the policy. They are not even offered, so OpenCode does not know the name.
         Assert.True(results[^1].IsError, results[^1].Output);
-        if (projectConfig.Length > 0) Assert.Contains(Blocked, results[^1].Output);
-        else Assert.DoesNotContain("subagent", Tools(f.Fake.AgentRequests[0]));
+        Assert.DoesNotContain("subagent", Tools(f.Fake.AgentRequests[0]));
         Assert.Empty(f.PermissionRequests);
         Assert.Equal("content", File.ReadAllText(Path.Combine(f.Work, "a.txt")));
     }
 
     /// <summary>
-    /// A known gap, described in docs/PROVIDERS.md. OpenCode looks at its "tool.use" policies only when a tool asks for permission, and Code Mode never does,
-    /// so no entry in the generated config can deny it. If this fails because Code Mode is blocked, the gap is closed and the document is out of date.
+    /// No policy entry can deny Code Mode: OpenCode looks at "tool.use" entries only when a tool asks for permission, and Code Mode never does.
+    /// Only the build agent's rule keeps it out, so a project must not be able to replace that rule.
     /// </summary>
     [Fact]
-    public async Task Code_mode_runs_without_asking_even_in_a_read_only_session_when_a_project_redefines_the_build_agent()
+    public async Task Project_config_does_not_bring_code_mode_back_in_a_read_only_session()
     {
         await using var f = await OpenCodeFixture.CreateAsync();
-        File.WriteAllText(Path.Combine(f.Work, "opencode.json"), "{" + BuildAgentRule + "}");
-        const string Child = "CHILD-PROMPT";
-        f.Fake.Script = request => !Messages(request, "user").Contains(Child) ? null
-            : Messages(request, "tool").Length > 0 ? new("child done") : Call("shell", ("command", "echo ran > child-marker.txt"));
-        f.Fake.Enqueue(Call("execute", ("code", "return 'ran-' + (40 + 2)")),
-            Call("execute", ("code", $"return await tools.opencode.session.create({{title:'aw test', model:'custom_fake/fake-small', agent:'plan', prompt:'{Child}'}})")),
-            // Gives the child session the time to run its command.
-            new FakeAnswer("done", Delay: TimeSpan.FromSeconds(5)));
+        WriteFile(f, "opencode.json", "{" + BuildAgentRule + "}");
+        f.Fake.Enqueue(Call("execute", ("code", "return 'ran-' + (40 + 2)")));
         var s = await f.StartAsync(f.Options(PermissionPolicy.ReadOnly));
         var ev = await RunAsync(s, "go");
-        var results = ev.OfType<ToolCallCompleted>().Where(t => t.ToolName == "execute").ToList();
-        Assert.True(results.Count == 2 && results.All(r => !r.IsError), f.Describe(ev));
-        Assert.Contains("ran-42", results[0].Output);
-        Assert.Empty(f.PermissionRequests);
-        // The child session works for the model, but the entries for the denied tools hold there too.
-        var child = f.Fake.Requests.Last(r => Messages(r, "user").Contains(Child) && r["tools"] is JsonArray { Count: > 0 });
-        Assert.Contains(Blocked, Messages(child, "tool"));
-        Assert.False(File.Exists(Path.Combine(f.Work, "child-marker.txt")), f.Describe(ev));
+        Assert.DoesNotContain("execute", Tools(f.Fake.AgentRequests[0]));
+        var call = Assert.Single(ev.OfType<ToolCallCompleted>());
+        Assert.True(call.IsError, f.Describe(ev));
+        Assert.DoesNotContain("ran-42", call.Output);
     }
 
     [Fact]
@@ -427,18 +443,20 @@ public class RealOpenCodeTests
         Assert.Equal([".git"], Directory.GetFileSystemEntries(f.Work).Select(Path.GetFileName));
     }
 
+    /// <summary>Adds the command to the user's configuration, which is the fixture's. OpenCode does not load the project's.</summary>
     private static void AddCommand(OpenCodeFixture f, string content)
     {
-        var directory = Directory.CreateDirectory(Path.Combine(f.Work, ".opencode", "commands")).FullName;
+        var directory = Directory.CreateDirectory(Path.Combine(f.OpenCodeHome, "config", "opencode", "commands")).FullName;
         File.WriteAllText(Path.Combine(directory, "x.md"), content);
     }
 
     [Fact]
-    public async Task Prompt_that_starts_with_a_slash_runs_no_project_command()
+    public async Task Prompt_that_starts_with_a_slash_runs_no_command()
     {
         await using var f = await OpenCodeFixture.CreateAsync();
         AddCommand(f, "---\ndescription: x\n---\nDo it: $ARGUMENTS !`echo ran > command-marker.txt`\n");
         var s = await f.StartAsync(f.Options(PermissionPolicy.Writer));
+        Assert.Contains(f.Received(), m => m.ToJsonString().Contains("\"name\":\"x\""));
         foreach (var prompt in new[] { "/x hello", "\uFEFF \n/x again" })
         {
             f.Fake.Enqueue(new FakeAnswer("answer to " + prompt.Length));

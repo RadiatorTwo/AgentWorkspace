@@ -430,6 +430,16 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
+    public async Task Start_turns_the_projects_own_configuration_off()
+    {
+        // OpenCode applies it after the generated file, so it could replace the rules of the session.
+        ProcessHostOptions? started = null;
+        await using var s = await Provider(new FakeOpenCode(), Endpoint, onStart: o => started = o).StartSessionAsync(Opts() with { Model = "fake-coder" }, TestContext.Current.CancellationToken);
+        Assert.Equal("1", started!.Environment["OPENCODE_CONFIG_PROJECT_DISABLE"]);
+        Assert.Equal("1", started.Environment["OPENCODE_DISABLE_PROJECT_CONFIG"]);
+    }
+
+    [Fact]
     public async Task Processes_of_the_same_session_do_not_share_a_config_file()
     {
         // A closing session and its restart overlap; so can two starts.

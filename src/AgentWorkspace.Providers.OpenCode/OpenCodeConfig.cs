@@ -28,7 +28,7 @@ public static class OpenCodeConfig
         var config = new JsonObject();
         if (policy != null)
         {
-            // Set on the build agent: agent rules are applied last, so an allow-all rule in the project's opencode.json does not win.
+            // Set on the build agent: agent rules are applied after top-level ones. The provider turns project configuration off, whose agent rules would come later still.
             // Everything else is denied, above all "execute" (Code Mode): its scripts can start sessions under agents that do not ask. Without it OpenCode offers MCP tools under their own names.
             config["agents"] = new JsonObject { ["build"] = new JsonObject { ["permissions"] = new JsonArray([Rule("*", "*", "deny"), .. AskedActions.Select(a => Rule(a, "*", "ask"))]) } };
             config["policies"] = new JsonArray([.. OpenCodePolicy.DeniedResources(policy).Select(r => Rule("tool.use", r, "deny"))]);
