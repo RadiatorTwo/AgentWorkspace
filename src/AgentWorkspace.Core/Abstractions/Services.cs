@@ -77,6 +77,15 @@ public interface ISessionStore
     void AppendEvent(string sessionId, string? taskId, string type, string payloadJson);
     Task<IReadOnlyList<(DateTimeOffset At, string Type, string Payload)>> ListEventsAsync(string sessionId, int limit = 5000);
     Task RecordUsageAsync(string sessionId, string providerId, UsageReported usage);
+    /// <summary>The session and, for a coordinator, the worker sessions of its workflows. Empty if the session does not exist.</summary>
+    Task<IReadOnlyList<AgentSessionRecord>> ListSessionTreeAsync(string id);
+    /// <summary>
+    /// Deletes the session tree with its messages, events and approvals, and a coordinator's workflows with their tasks, in one transaction.
+    /// Refused with UnfinishedTasks while a task of its workflows, or a task one of its sessions works on, is not in a final state.
+    /// The state of the workflow itself does not matter: an abandoned workflow without open tasks goes with its session.
+    /// Usage records are kept. Whether a session is live is not known here; see SessionCleanup.
+    /// </summary>
+    Task<SessionDeleteResult> DeleteSessionTreeAsync(string id);
 }
 
 public interface ITaskStore
@@ -85,6 +94,8 @@ public interface ITaskStore
     Task<WorkflowRecord?> GetWorkflowAsync(string id);
     Task<WorkflowRecord?> GetActiveWorkflowForSessionAsync(string coordinatorSessionId);
     Task<IReadOnlyList<WorkflowRecord>> ListOpenWorkflowsAsync();
+    /// <summary>Every workflow of the project, finished ones included, oldest first.</summary>
+    Task<IReadOnlyList<WorkflowRecord>> ListWorkflowsAsync(string projectId);
     Task UpdateWorkflowAsync(WorkflowRecord workflow);
 
     /// <summary>Inserts the task with its dependencies atomically. Returns the existing task when the idempotency key or an active identical fingerprint already exists.</summary>

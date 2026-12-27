@@ -124,20 +124,135 @@ public class DesktopTests(HeadlessFixture ui)
 
     private static JsonObject T(string agent, string title, string intent = "write") => new() { ["agent_id"] = agent, ["title"] = title, ["instructions"] = "do " + title, ["intent"] = intent };
 
+    private sealed class YesDialogs : IDialogService
+    {
+        public List<string> Asked { get; } = [];
+        public Task<string?> PickFolderAsync(string title) => Task.FromResult<string?>(null);
+        public Task<string?> PickSaveFileAsync(string title, string suggestedName, string extension) => Task.FromResult<string?>(null);
+        public Task<string?> PickOpenFileAsync(string title, string extension) => Task.FromResult<string?>(null);
+        public Task<bool> ConfirmAsync(string title, string message, string confirmText = "OK") { Asked.Add(title); return Task.FromResult(true); }
+        public Task SetClipboardAsync(string text) => Task.CompletedTask;
+    }
+
+    [Fact]
+    public Task Sessions_are_swept_by_age_and_deleted_one_by_one() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm;
+        var dialogs = new YesDialogs();
+        shell.S.Dialogs = dialogs;
+        var project = await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-cleanup"));
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project!.Id && vm.TeamAgents.Count == 9, what: "project selection");
+        await vm.NewCoordinatorSessionCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.SelectedChat is { IsLoaded: true }, what: "chat tab");
+        var open = vm.SelectedChat!.SessionId;
+        var old = DateTimeOffset.UtcNow.AddDays(-40);
+        foreach (var id in new[] { "old-open", "old-closed" })
+            await shell.S.Sessions.UpsertSessionAsync(new AgentSessionRecord { Id = id, ProjectId = project!.Id, AgentId = "x", ProviderId = "codex", Kind = SessionKind.Direct, Title = id, CreatedAt = old, UpdatedAt = old });
+        await vm.OnRolesChangedAsync();
+        await HeadlessFixture.Until(() => vm.Sessions.Count == 3, what: "session list");
+        await vm.Sessions.Single(s => s.Id == "old-open").OpenCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.Chats.Count == 2, what: "second chat tab");
+        vm.LeftTabIndex = 1;
+        HeadlessFixture.Shot(shell.Window, "sessions-cleanup");
+
+        await vm.CleanUpSessionsCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.Sessions.Count == 2, what: "sweep");
+        Assert.Equal(new[] { "old-open", open }.Order(), vm.Sessions.Select(s => s.Id).Order());   // the old one in a tab and the new one stay
+
+        await vm.Sessions.Single(s => s.Id == "old-open").DeleteCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.Sessions.Count == 1 && vm.Chats.Count == 1, what: "single delete closes its tab");
+        Assert.Equal(open, vm.Chats.Single().SessionId);
+        Assert.Equal(open, Assert.Single(await shell.S.Sessions.ListSessionsAsync(project!.Id)).Id);
+        Assert.Equal(["Clean up sessions", "Delete session"], dialogs.Asked);
+    });
+
+    [Fact]
+    public Task The_session_list_shows_workers_below_their_coordinator_with_their_state_and_deletes_a_selection() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync();
+        var vm = shell.Vm;
+        var dialogs = new YesDialogs();
+        shell.S.Dialogs = dialogs;
+        var project = await vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-session-tree"));
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project!.Id && vm.TeamAgents.Count == 9, what: "project selection");
+        var day = DateTimeOffset.UtcNow.AddDays(-3);
+        AgentSessionRecord Session(string id, SessionKind kind, int hour, string? parent = null) =>
+            new() { Id = id, ProjectId = project!.Id, AgentId = "x", ProviderId = "codex", Kind = kind, Title = id, ParentSessionId = parent, CreatedAt = day.AddHours(hour), UpdatedAt = day.AddHours(hour) };
+        // "c1" is older than the direct chat, but its second worker was used last.
+        foreach (var r in new[] { Session("c1", SessionKind.Coordinator, 0), Session("w1", SessionKind.Worker, 1, "c1"), Session("direct", SessionKind.Direct, 2), Session("w2", SessionKind.Worker, 3, "c1"), Session("c2", SessionKind.Coordinator, -5) })
+            await shell.S.Sessions.UpsertSessionAsync(r);
+        var workflow = new WorkflowRecord { Id = "wf1", ProjectId = project!.Id, CoordinatorSessionId = "c1", TeamId = "t", State = WorkflowState.WaitingForUser, CreatedAt = day, UpdatedAt = day };
+        await shell.S.Tasks.CreateWorkflowAsync(workflow);
+        TaskRecord Delegated(string id, string session) => new()
+        {
+            Id = id, WorkflowId = "wf1", ProjectId = project.Id, AgentId = "x", Title = id, Instructions = "do", WorkingDirectory = project.PrimaryDirectory, Fingerprint = id,
+            WorkerSessionId = session, CreatedAt = day, UpdatedAt = day,
+        };
+        await shell.S.Tasks.CreateTaskAsync(Delegated("t1", "w1"));
+        await shell.S.Tasks.CreateTaskAsync(Delegated("t2", "w2"));
+        await shell.S.Tasks.TransitionAsync("t1", TaskState.Queued);
+        await shell.S.Tasks.TransitionAsync("t1", TaskState.Running);
+        await shell.S.Tasks.TransitionAsync("t1", TaskState.Completed);
+        await shell.S.Tasks.TransitionAsync("t2", TaskState.Queued);
+        await shell.S.Tasks.TransitionAsync("t2", TaskState.Running);
+        await shell.S.Tasks.TransitionAsync("t2", TaskState.Failed);
+        await vm.OnRolesChangedAsync();
+        await HeadlessFixture.Until(() => vm.Sessions.Count == 5, what: "session list");
+
+        Assert.Equal(["c1", "w1", "w2", "direct", "c2"], vm.Sessions.Select(x => x.Id));
+        Assert.Equal([false, true, true, false, false], vm.Sessions.Select(x => x.IsChild));
+        SessionItemViewModel Item(string id) => vm.Sessions.Single(x => x.Id == id);
+        Assert.Equal((SessionMark.Attention, "Waiting for you"), (Item("c1").Mark, Item("c1").StatusText));
+        Assert.Equal((SessionMark.Done, "Completed"), (Item("w1").Mark, Item("w1").StatusText));
+        Assert.Equal((SessionMark.Failed, "Failed"), (Item("w2").Mark, Item("w2").StatusText));
+        Assert.Equal((SessionMark.None, ""), (Item("direct").Mark, Item("direct").StatusText));
+        Assert.Contains("Completed", Item("w1").Subtitle);
+        Assert.DoesNotContain("Worker", Item("w1").Subtitle);   // the indent says it
+        Assert.StartsWith("Coordinator", Item("c1").Subtitle);
+        vm.LeftTabIndex = 1;
+        await Task.Delay(200);
+        // the rendered rows: the dot carries the state, a coordinator session stands out, a worker session is indented
+        ListBoxItem Row(string id) => shell.Window.GetVisualDescendants().OfType<ListBoxItem>().Single(i => i.DataContext is SessionItemViewModel x && x.Id == id);
+        string DotClasses(string id) => string.Join(" ", Row(id).GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Single().Classes.Where(c => c != "dot"));
+        Assert.Equal(("waiting", "done", "failed", ""), (DotClasses("c1"), DotClasses("w1"), DotClasses("w2"), DotClasses("direct")));
+        Assert.Contains(Row("c1").GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "c1" && t.FontWeight == Avalonia.Media.FontWeight.SemiBold);
+        Assert.DoesNotContain(Row("w1").GetVisualDescendants().OfType<TextBlock>(), t => t.FontWeight == Avalonia.Media.FontWeight.SemiBold);
+        Assert.Contains(Row("w1").GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "└" && t.IsVisible);
+        Assert.DoesNotContain(Row("c1").GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "└" && t.IsVisible);
+        HeadlessFixture.Shot(shell.Window, "sessions-tree");
+
+        // A turn that runs outranks the last state; a later worker session goes below the last one of its coordinator.
+        Item("w1").IsBusy = true;
+        Assert.Equal((SessionMark.Running, "Working"), (Item("w1").Mark, Item("w1").StatusText));
+        Item("w1").IsBusy = false;
+
+        Assert.False(vm.DeleteSelectedSessionsCommand.CanExecute(null));
+        foreach (var id in new[] { "c1", "w1", "direct" }) vm.SelectedSessions.Add(Item(id));
+        Assert.True(vm.DeleteSelectedSessionsCommand.CanExecute(null));
+        await vm.DeleteSelectedSessionsCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => vm.Sessions.Count == 1, what: "selection deleted");
+        Assert.Equal("c2", vm.Sessions.Single().Id);   // the unselected worker went with its coordinator
+        Assert.Equal("c2", Assert.Single(await shell.S.Sessions.ListSessionsAsync(project.Id)).Id);
+        Assert.Equal(["Delete sessions"], dialogs.Asked);
+    });
+
     [Fact]
     public Task Shell_runs_a_delegation_end_to_end_and_shows_it() => ui.Run(async () =>
     {
         await using var shell = await StartAsync();
         var vm = shell.Vm;
         var turn = 0;
+        // This run has no review step; the requirement has its own test.
+        await shell.S.Settings.SaveAsync(shell.S.Settings.Current with { RequireIndependentReview = false });
         shell.Claude.Handler = Coordinator;
         shell.Codex.Handler = (s, p, ct) => MockSession.Reply("Implemented.", "{\"summary\":\"translated the function\",\"changed_files\":[\"src/lib.rs\"],\"verification\":[{\"name\":\"cargo test\",\"status\":\"passed\",\"detail\":\"12 tests\"}]}");
 
         var dir = TestHost.NewDir("ui-project");
         var project = await vm.AddProjectDirectoryAsync(dir);
         Assert.NotNull(project);
-        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project!.Id && vm.TeamAgents.Count == 6, what: "project selection");
-        Assert.Equal("Recomp Development", vm.TeamName);
+        await HeadlessFixture.Until(() => vm.SelectedProject?.Id == project!.Id && vm.TeamAgents.Count == 9, what: "project selection");
+        Assert.Equal("Static Recompilation Team", vm.TeamName);
         Assert.Equal(dir, project!.PrimaryDirectory, ignoreCase: OperatingSystem.IsWindows());
         Assert.Empty(Directory.EnumerateFileSystemEntries(dir));           // opening the project wrote nothing into it
 
@@ -340,7 +455,7 @@ public class DesktopTests(HeadlessFixture ui)
         var window = new SettingsWindow { DataContext = settings };
         window.Show();
         await settings.LoadAsync();
-        await HeadlessFixture.Until(() => settings.Agents.Count == 6 && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
+        await HeadlessFixture.Until(() => settings.Agents.Count == 9 && settings.Providers.All(p => p.Models.Count > 0), what: "settings load");
         Assert.All(settings.Providers, p => Assert.True(p.IsOk));
         HeadlessFixture.Shot(window, "settings");
 
@@ -378,9 +493,9 @@ public class DesktopTests(HeadlessFixture ui)
 
         // export -> import creates independent copies and rejects garbage
         var json = RolesExchange.Export(await s.Agents.ListAgentsAsync(), await s.Agents.ListTeamsAsync());
-        Assert.DoesNotContain("strict", json);                                          // project overrides are not exported
-        var imported = RolesExchange.Import(json, ["claude", "codex"], keepIds: false);
-        Assert.Empty(imported.Errors); Assert.Equal(6, imported.Agents.Count);
+        Assert.DoesNotContain("(strict)", json);                                         // project overrides are not exported
+        var imported = RolesExchange.Import(json, ["claude", "codex", "opencode"], keepIds: false);
+        Assert.Empty(imported.Errors); Assert.Equal(9, imported.Agents.Count);
         var importedTeam = Assert.Single(imported.Teams);
         Assert.Null(importedTeam.Validate(imported.Agents));
         Assert.DoesNotContain(imported.Agents, a => a.Id.StartsWith("agent_recomp"));
@@ -562,7 +677,7 @@ public class DesktopTests(HeadlessFixture ui)
         await shell.S.Agents.UpsertAgentAsync(dev with { Model = "", Effort = "", Fallbacks = fallback ? [new("mockw2")] : [] });
         await shell.Vm.OnRolesChangedAsync();
         var project = (await shell.Vm.AddProjectDirectoryAsync(TestHost.NewDir("ui-provider")))!;
-        await HeadlessFixture.Until(() => shell.Vm.SelectedProject?.Id == project.Id && shell.Vm.TeamAgents.Count == 6, what: "project selection");
+        await HeadlessFixture.Until(() => shell.Vm.SelectedProject?.Id == project.Id && shell.Vm.TeamAgents.Count == 9, what: "project selection");
         var titles = new ConcurrentQueue<string>();
         shell.Claude.Handler = Coordinator;
         await shell.Vm.NewCoordinatorSessionCommand.ExecuteAsync(null);
@@ -748,6 +863,88 @@ public class DesktopTests(HeadlessFixture ui)
     }
 
     /// <summary>The OpenCode path names no executable, so that no test starts a real OpenCode.</summary>
+    [Fact]
+    public Task Settings_edit_scheduling_reset_built_in_agents_and_keep_the_shared_prompt_apart() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new MockProvider("opencode"));
+        var dialogs = new YesDialogs(); shell.S.Dialogs = dialogs;
+        var agents = shell.S.Agents;
+        var settings = new SettingsViewModel(shell.S, shell.Vm);
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Count == 9 && settings.Providers.Count == 3 && settings.SharedPrompt.Length > 0 && !settings.IsLoadingProviders, what: "settings load");
+
+        // Priority, execution and availability belong to the agent and survive a save.
+        var auditor = settings.Agents.Single(a => a.Id == "agent_local_code_auditor");
+        Assert.Equal((AgentPriority.Low, true, true, true), (auditor.Priority, auditor.Background, auditor.Enabled, auditor.IsBuiltIn));
+        settings.SelectedAgent = auditor;
+        auditor.Priority = AgentPriority.High; auditor.Background = false; auditor.Enabled = false; auditor.Prompt = "mine";
+        Assert.True(auditor.IsDirty);
+        Assert.Contains("(disabled)", auditor.Display);
+        await settings.SaveAgentCommand.ExecuteAsync(null);
+        var stored = (await agents.GetAgentAsync(auditor.Id))!;
+        Assert.Equal((AgentPriority.High, false, false, "mine"), (stored.Priority, stored.Background, stored.Enabled, stored.Prompt));
+
+        // Only a built-in agent can be reset, and only after the question.
+        await HeadlessFixture.Until(() => settings.SelectedAgent?.Id == auditor.Id, what: "selection after save");
+        await settings.ResetAgentCommand.ExecuteAsync(null);
+        Assert.Equal(["Reset agent"], dialogs.Asked);
+        var template = DefaultTeams.Find(auditor.Id)!;
+        stored = (await agents.GetAgentAsync(auditor.Id))!;
+        Assert.Equal((template.Priority, template.Background, template.Enabled, template.Prompt), (stored.Priority, stored.Background, stored.Enabled, stored.Prompt));
+        await HeadlessFixture.Until(() => settings.SelectedAgent is { Id: "agent_local_code_auditor", Enabled: true, Background: true }, what: "reset agent shown");
+        settings.NewAgentCommand.Execute(null);
+        Assert.False(settings.SelectedAgent!.IsBuiltIn);
+        await settings.ResetAgentCommand.ExecuteAsync(null);
+        Assert.Single(dialogs.Asked);
+
+        // A copy of a team shares the agents.
+        settings.SelectedTeam = settings.Teams.Single();
+        await settings.DuplicateTeamCommand.ExecuteAsync(null);
+        Assert.Equal("Static Recompilation Team (copy)", settings.SelectedTeam!.Name);
+        await settings.SaveTeamCommand.ExecuteAsync(null);
+        var teams = await agents.ListTeamsAsync();
+        Assert.Equal(2, teams.Count);
+        var copy = teams.Single(t => t.Id != DefaultTeams.RecompTeamId);
+        Assert.Equal((9, "agent_recomp_coordinator"), (copy.MemberAgentIds.Count, copy.CoordinatorAgentId));
+
+        // Reset of everything: the copy and the user's own agent are gone, the nine and their team are back.
+        await agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_mine", Name = "Mine", ProviderId = "claude", Prompt = "x" });
+        await agents.DeleteAgentAsync("agent_local_maintenance");
+        await settings.ResetAllAgentsCommand.ExecuteAsync(null);
+        Assert.Equal("Reset all agents", dialogs.Asked[^1]);
+        Assert.Equal(DefaultTeams.RecompTeamId, Assert.Single(await agents.ListTeamsAsync()).Id);
+        Assert.Equal(DefaultTeams.RecompAgents.Select(a => a.Id).Order(), (await agents.ListAgentsAsync()).Select(a => a.Id).Order());
+        await HeadlessFixture.Until(() => settings.Agents.Count == 9 && settings.Teams.Count == 1, what: "lists after reset");
+
+        // The shared prompt is one stored value, not part of any agent.
+        Assert.Equal(DefaultTeams.SharedPrompt, settings.SharedPrompt);
+        settings.SharedPrompt = "Rule one.";
+        await settings.SaveSharedPromptCommand.ExecuteAsync(null);
+        Assert.Equal("Rule one.", await DefaultTeams.GetSharedPromptAsync(shell.S.SettingsStore));
+        settings.ResetSharedPromptCommand.Execute(null);
+        Assert.Equal(DefaultTeams.SharedPrompt, settings.SharedPrompt);
+        Assert.Equal("Rule one.", await DefaultTeams.GetSharedPromptAsync(shell.S.SettingsStore)); // shown, not yet saved
+
+        // A provider is one inference resource: OpenCode runs one task at a time unless the user says otherwise.
+        var options = shell.Sp.GetRequiredService<OrchestrationOptions>();
+        Assert.Equal((1, 3, true), (options.ProviderLimit("opencode"), options.ProviderLimit("claude"), options.RequireIndependentReview));
+        var openCode = settings.Providers.Single(p => p.Provider.Id == "opencode");
+        Assert.Equal((1, 3), (openCode.DefaultConcurrency, settings.Providers.Single(p => p.Provider.Id == "claude").DefaultConcurrency));
+        Assert.Null(openCode.Concurrency);
+        openCode.Concurrency = 2; settings.Providers.Single(p => p.Provider.Id == "claude").Concurrency = 1;
+        settings.RequireIndependentReview = false;
+        HeadlessFixture.Shot(window, "settings-provider-limit");
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Assert.Equal((2, 1, 3, false), (options.ProviderLimit("opencode"), options.ProviderLimit("claude"), options.ProviderLimit("codex"), options.RequireIndependentReview));
+        using var reopened = await OpenSettingsAsync(shell);
+        Assert.Equal(2, reopened.Providers.Single(p => p.Provider.Id == "opencode").Concurrency);
+        Assert.Null(reopened.Providers.Single(p => p.Provider.Id == "codex").Concurrency);
+        window.Close();
+        settings.Dispose();
+    });
+
     private static async Task<SettingsViewModel> OpenSettingsAsync(Shell shell)
     {
         var settings = new SettingsViewModel(shell.S, shell.Vm);
@@ -1168,10 +1365,17 @@ public class DesktopTests(HeadlessFixture ui)
         MockProvider openCode = new("opencode") { Status = new(false, null, null, null, null, "Executable not found: opencode") };
         await using var shell = await StartAsync(show: false, endpoint, crashed, openCode);
         await HeadlessFixture.Until(() => shell.Vm.ProviderStatus.Contains("Mock opencode: not found"), what: "provider check");
+        // The three built-in local agents use OpenCode, so its absence is reported until they are disabled.
+        await HeadlessFixture.Until(() => Notes("opencode").Count == 1, what: "warning for the local agents");
+        foreach (var a in DefaultTeams.RecompAgents.Where(a => a.ProviderId == "opencode")) await shell.S.Agents.UpsertAgentAsync(a with { Enabled = false });
+        Dispatcher.UIThread.RunJobs();
+        var before = shell.S.Notifications.Received;
+        await shell.Vm.RefreshProvidersAsync();
+        Assert.Contains("Mock opencode: not found", shell.Vm.ProviderStatus);
         Assert.Contains("Mock custom_box: not available", shell.Vm.ProviderStatus);
         Assert.Contains("Mock custom_crashed: not available", shell.Vm.ProviderStatus);
         Dispatcher.UIThread.RunJobs();
-        Assert.Empty(shell.S.Notifications.Center);                        // no endpoint is configured and no agent uses one
+        Assert.Equal(before, shell.S.Notifications.Received);              // no endpoint is configured and no enabled agent uses one
 
         shell.Codex.Status = new(true, "x", "1", false, null, "No login.");
         await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_oc", Name = "Uses it", ProviderId = "claude", Fallbacks = [new("opencode")] });

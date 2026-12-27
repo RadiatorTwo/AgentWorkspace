@@ -31,6 +31,9 @@ public sealed class TaskStore(Database db, IClock clock) : ITaskStore
     public Task<IReadOnlyList<WorkflowRecord>> ListOpenWorkflowsAsync() => db.ReadAsync<IReadOnlyList<WorkflowRecord>>(c =>
         c.Query(null, "SELECT * FROM workflows WHERE state NOT IN ('Completed','Stopped') ORDER BY created_at;", MapWf));
 
+    public Task<IReadOnlyList<WorkflowRecord>> ListWorkflowsAsync(string projectId) => db.ReadAsync<IReadOnlyList<WorkflowRecord>>(c =>
+        c.Query(null, "SELECT * FROM workflows WHERE project_id=$p ORDER BY created_at;", MapWf, ("$p", projectId)));
+
     public Task UpdateWorkflowAsync(WorkflowRecord w) => db.WriteAsync((c, tx) =>
     {
         c.Exec(tx, "UPDATE workflows SET state=$st, completion_summary=$cs, stop_reason=$sr, budget_json=$b, continuation_count=$cc, non_progress_count=$np, updated_at=$u WHERE id=$id;",
@@ -45,7 +48,7 @@ public sealed class TaskStore(Database db, IClock clock) : ITaskStore
         RequiresStableSnapshot = r.B("requires_stable_snapshot"), IsReview = r.B("is_review"), ReviewOfTaskId = r.Str("review_of_task_id"),
         FileScope = Json.From<List<string>>(r.S("file_scope_json")), CompletionCriteria = r.S("completion_criteria"), IdempotencyKey = r.Str("idempotency_key"),
         Fingerprint = r.S("fingerprint"), DependsOn = deps, WorkerSessionId = r.Str("worker_session_id"), StateReason = r.Str("state_reason"), AttemptCount = r.I("attempt_count"),
-        LimitRestarts = r.I("limit_restarts"), ContinuesTaskId = r.Str("continues_task_id"),
+        LimitRestarts = r.I("limit_restarts"), ContinuesTaskId = r.Str("continues_task_id"), Exclusive = r.B("exclusive"),
         CreatedAt = r.T("created_at"), UpdatedAt = r.T("updated_at"), StartedAt = r.NT("started_at"), FinishedAt = r.NT("finished_at"),
     };
 
@@ -73,11 +76,11 @@ public sealed class TaskStore(Database db, IClock clock) : ITaskStore
         }
         c.Exec(tx, """
             INSERT INTO tasks(id,workflow_id,project_id,agent_id,title,instructions,working_directory,state,priority,intent,requires_stable_snapshot,is_review,review_of_task_id,
-                file_scope_json,completion_criteria,idempotency_key,fingerprint,worker_session_id,state_reason,attempt_count,created_at,updated_at,started_at,finished_at,limit_restarts,continues_task_id)
-            VALUES ($id,$w,$p,$a,$ti,$in,$wd,$st,$pr,$it,$rs,$ir,$ro,$fs,$cc,$ik,$fp,$ws,$sr,$ac,$c,$u,NULL,NULL,$lr,$ct);
+                file_scope_json,completion_criteria,idempotency_key,fingerprint,worker_session_id,state_reason,attempt_count,created_at,updated_at,started_at,finished_at,limit_restarts,continues_task_id,exclusive)
+            VALUES ($id,$w,$p,$a,$ti,$in,$wd,$st,$pr,$it,$rs,$ir,$ro,$fs,$cc,$ik,$fp,$ws,$sr,$ac,$c,$u,NULL,NULL,$lr,$ct,$ex);
             """, ("$id", t.Id), ("$w", t.WorkflowId), ("$p", t.ProjectId), ("$a", t.AgentId), ("$ti", t.Title), ("$in", t.Instructions), ("$wd", t.WorkingDirectory), ("$st", t.State.ToString()),
             ("$pr", t.Priority), ("$it", t.Intent.ToString()), ("$rs", t.RequiresStableSnapshot ? 1 : 0), ("$ir", t.IsReview ? 1 : 0), ("$ro", t.ReviewOfTaskId), ("$fs", Json.To(t.FileScope)),
-            ("$cc", t.CompletionCriteria), ("$ik", t.IdempotencyKey), ("$fp", t.Fingerprint), ("$ws", t.WorkerSessionId), ("$sr", t.StateReason), ("$ac", t.AttemptCount), ("$c", t.CreatedAt.Ticks()), ("$u", t.UpdatedAt.Ticks()), ("$lr", t.LimitRestarts), ("$ct", t.ContinuesTaskId));
+            ("$cc", t.CompletionCriteria), ("$ik", t.IdempotencyKey), ("$fp", t.Fingerprint), ("$ws", t.WorkerSessionId), ("$sr", t.StateReason), ("$ac", t.AttemptCount), ("$c", t.CreatedAt.Ticks()), ("$u", t.UpdatedAt.Ticks()), ("$lr", t.LimitRestarts), ("$ct", t.ContinuesTaskId), ("$ex", t.Exclusive ? 1 : 0));
         foreach (var d in t.DependsOn.Distinct())
             c.Exec(tx, "INSERT INTO task_dependencies(task_id, depends_on_task_id) VALUES ($t,$d);", ("$t", t.Id), ("$d", d));
         return (t, false);

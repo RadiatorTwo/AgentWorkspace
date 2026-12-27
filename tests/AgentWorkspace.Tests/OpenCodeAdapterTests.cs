@@ -135,15 +135,25 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
-    public void Thoughts_are_reported_and_other_updates_are_ignored()
+    public void The_chunks_of_a_thought_are_reported_as_one_summary_and_other_updates_are_ignored()
     {
-        var ev = MapUpdates(
-        [
-            """{"params":{"update":{"sessionUpdate":"agent_thought_chunk","messageId":"m","content":{"type":"text","text":"thinking"}}}}""",
-            """{"params":{"update":{"sessionUpdate":"agent_thought_chunk","messageId":"m","content":{"type":"text","text":""}}}}""",
-            """{"params":{"update":{"sessionUpdate":"session_info_update","title":"hello from fake"}}}""",
-        ], new OpenCodeMapperState());
-        Assert.Equal("thinking", Assert.IsType<ReasoningSummary>(Assert.Single(ev)).Text);
+        static string Thought(string text) => $"{{\"params\":{{\"update\":{{\"sessionUpdate\":\"agent_thought_chunk\",\"messageId\":\"m\",\"content\":{{\"type\":\"text\",\"text\":\"{text}\"}}}}}}}}";
+        const string notice = """{"params":{"update":{"sessionUpdate":"session_info_update","title":"hello from fake"}}}""";
+        var s = new OpenCodeMapperState();
+        // A notice in the middle of a thought does not split it, and nothing is reported before the thought is over.
+        Assert.Empty(MapUpdates([Thought("Read the"), Thought(""), notice, Thought(" file"), Thought(". Ensure")], s));
+        var ev = MapUpdates([Chunk("m", "done")], s);
+        Assert.Equal("Read the file. Ensure", Assert.IsType<ReasoningSummary>(ev[0]).Text);
+        Assert.IsType<TextDelta>(ev[1]);
+        Assert.Equal(2, ev.Count);
+
+        // A thought that is still open when the turn ends is reported before the turn's end; one of blanks only is not reported at all.
+        MapUpdates([Thought("last"), Thought(" one")], s);
+        ev = Stop("end_turn", s);
+        Assert.Equal("last one", Assert.IsType<ReasoningSummary>(ev[0]).Text);
+        Assert.IsType<TurnCompleted>(ev[^1]);
+        MapUpdates([Thought(" "), Thought("\\n")], s);
+        Assert.DoesNotContain(Stop("end_turn", s), e => e is ReasoningSummary);
     }
 
     [Theory]

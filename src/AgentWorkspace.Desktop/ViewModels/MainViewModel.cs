@@ -23,15 +23,57 @@ public sealed partial class ProjectItemViewModel(Project project) : ObservableOb
     public string GroupName => Project.Group.Length == 0 ? "Ungrouped" : Project.Group;
 }
 
-public sealed partial class SessionItemViewModel(AgentSessionRecord record, string agentName, MainViewModel owner) : ObservableObject
+/// <summary>What the dot in front of a session says. Attention: the session waits for the user.</summary>
+public enum SessionMark { None, Running, Attention, Done, Failed }
+
+/// <summary>Where the work of a session stands: the task of a worker session, the workflow of a coordinator session. A direct chat has neither.</summary>
+public readonly record struct SessionProgress(SessionMark Mark, string Text)
+{
+    public static SessionProgress Of(TaskRecord t) => t.State switch
+    {
+        TaskState.Running => new(SessionMark.Running, "Running"),
+        TaskState.Completed => new(SessionMark.Done, "Completed"),
+        TaskState.Failed => new(SessionMark.Failed, "Failed"),
+        TaskState.Cancelled => new(SessionMark.Failed, "Cancelled"),
+        TaskState.Interrupted => new(SessionMark.Attention, "Interrupted"),
+        TaskState.WaitingForApproval => new(SessionMark.Attention, "Waiting for approval"),
+        TaskState.WaitingForInput => new(SessionMark.Attention, "Waiting for input"),
+        TaskState.WaitingForDependency => new(SessionMark.None, "Waiting for dependency"),
+        TaskState.Paused => new(SessionMark.None, "On hold"),
+        _ => new(SessionMark.None, t.State.ToString()),
+    };
+
+    public static SessionProgress Of(WorkflowRecord w) => w.State switch
+    {
+        WorkflowState.WaitingForTasks => new(SessionMark.Running, "Waiting for tasks"),
+        WorkflowState.WaitingForUser => new(SessionMark.Attention, "Waiting for you"),
+        WorkflowState.Completed => new(SessionMark.Done, "Completed"),
+        WorkflowState.Stopped => new(SessionMark.Failed, "Stopped"),
+        _ => new(SessionMark.None, "Active"),
+    };
+}
+
+public sealed partial class SessionItemViewModel(AgentSessionRecord record, string agentName, bool isChild, MainViewModel owner) : ObservableObject
 {
     [ObservableProperty, NotifyPropertyChangedFor(nameof(Title), nameof(Subtitle))] private AgentSessionRecord _record = record;
-    [ObservableProperty] private bool _isBusy;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(Mark), nameof(StatusText), nameof(Subtitle), nameof(IsRunning), nameof(NeedsAttention), nameof(IsDone), nameof(IsFailed))] private bool _isBusy;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(Mark), nameof(StatusText), nameof(Subtitle), nameof(IsRunning), nameof(NeedsAttention), nameof(IsDone), nameof(IsFailed))] private SessionProgress _progress;
     public string Id => Record.Id;
     public string Title => Record.Title;
-    public string Subtitle => $"{Record.Kind} · {agentName} · {Record.UpdatedAt.ToLocalTime():MMM d HH:mm}";
+    /// <summary>A turn that is running right now outranks what the task or workflow last reported.</summary>
+    public SessionMark Mark => IsBusy ? SessionMark.Running : Progress.Mark;
+    public string StatusText => IsBusy ? "Working" : Progress.Text ?? "";
+    public bool IsRunning => Mark == SessionMark.Running;
+    public bool NeedsAttention => Mark == SessionMark.Attention;
+    public bool IsDone => Mark == SessionMark.Done;
+    public bool IsFailed => Mark == SessionMark.Failed;
+    public string Subtitle => string.Join(" · ", new[] { IsChild ? "" : Record.Kind.ToString(), agentName, StatusText, $"{Record.UpdatedAt.ToLocalTime():MMM d HH:mm}" }.Where(p => p.Length > 0));
     public bool IsWorker => Record.Kind == SessionKind.Worker;
+    /// <summary>A worker session shown below the coordinator session that started it.</summary>
+    public bool IsChild => isChild;
+    public bool IsCoordinator => Record.Kind == SessionKind.Coordinator;
     [RelayCommand] private Task Open() => owner.OpenSessionAsync(Record);
+    [RelayCommand] private Task Delete() => owner.DeleteSessionAsync(Record);
 }
 
 public sealed partial class AgentItemViewModel(AgentDefinition agent, bool isCoordinator, bool isOverridden, MainViewModel owner) : ObservableObject
@@ -41,7 +83,14 @@ public sealed partial class AgentItemViewModel(AgentDefinition agent, bool isCoo
     public bool IsCoordinator => isCoordinator;
     public bool IsOverridden => isOverridden;
     public string Role => isCoordinator ? "Coordinator" : agent.RoleType.ToString();
-    public string ProviderText => string.Join(" · ", new[] { agent.ProviderId, agent.Model.Length > 0 ? agent.Model : "provider default", agent.Effort == ModelResolver.HighestEffort ? "highest effort" : agent.Effort }.Where(x => x.Length > 0));
+    /// <summary>The provider is not registered: not installed, a removed or disabled endpoint, or an unknown ID.</summary>
+    public bool ProviderMissing => owner.Services.Providers.Find(agent.ProviderId) == null;
+    public bool CanChat => agent.Enabled && !ProviderMissing;
+    public string ProviderText => string.Join(" · ", new[]
+    {
+        agent.Enabled ? "" : "disabled", agent.ProviderId + (ProviderMissing ? " (not configured)" : ""), agent.Model.Length > 0 ? agent.Model : "provider default",
+        agent.Effort == ModelResolver.HighestEffort ? "highest effort" : agent.Effort, agent.Background ? "background" : "",
+    }.Where(x => x.Length > 0));
     public string PermissionText => string.Join(" · ", Enum.GetValues<PermissionCategory>().Where(c => agent.Permissions.Get(c) != PermissionLevel.Deny).Select(c => $"{c}: {agent.Permissions.Get(c)}"));
     [ObservableProperty, NotifyPropertyChangedFor(nameof(ActiveText), nameof(IsActive))] private int _activeTasks;
     public bool IsActive => ActiveTasks > 0;
@@ -61,6 +110,8 @@ public sealed partial class MainViewModel : ObservableObject
     private readonly ConcurrentDictionary<string, ChatViewModel> _chatsBySession = new();
     private readonly ConcurrentDictionary<string, string> _sessionLabels = new();
     private readonly HashSet<string> _busy = [];
+    /// <summary>Progress per session, with the creation and change time of the task or workflow it comes from: the newest one counts, in its latest state.</summary>
+    private readonly Dictionary<string, (DateTimeOffset From, DateTimeOffset Changed, SessionProgress Progress)> _progress = [];
     private Dictionary<string, string> _agentNames = new();
     private bool _hooked;
     private volatile bool _stopped;
@@ -75,6 +126,7 @@ public sealed partial class MainViewModel : ObservableObject
         Approvals = new ApprovalsViewModel(services);
         _events = new CoalescingBuffer<object>(services.Pump, OnBatch, maxPending: 50000);
         _outputBuffer = new CoalescingBuffer<OutputLine>(services.Pump, Output.AddRange, maxPending: 20000, minInterval: TimeSpan.FromMilliseconds(100));
+        SelectedSessions.CollectionChanged += (_, _) => DeleteSelectedSessionsCommand.NotifyCanExecuteChanged();
     }
 
     public AppServices Services => _s;
@@ -86,6 +138,8 @@ public sealed partial class MainViewModel : ObservableObject
     public ApprovalsViewModel Approvals { get; }
     public ObservableCollection<ProjectItemViewModel> Projects { get; } = [];
     public ObservableCollection<SessionItemViewModel> Sessions { get; } = [];
+    /// <summary>The sessions marked in the list; the list writes to it.</summary>
+    public ObservableCollection<SessionItemViewModel> SelectedSessions { get; } = [];
     public ObservableCollection<AgentItemViewModel> TeamAgents { get; } = [];
     public ObservableCollection<ChatViewModel> Chats { get; } = [];
     public ObservableCollection<TeamDefinition> Teams { get; } = [];
@@ -111,6 +165,8 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _hasProject;
     [ObservableProperty] private string _teamName = "";
     [ObservableProperty] private bool _showWorkerSessions = true;
+    /// <summary>Age limit of the session clean-up, in days since the last use.</summary>
+    [ObservableProperty] private decimal? _cleanupDays = 30;
     // project editor
     [ObservableProperty] private string _editName = "";
     [ObservableProperty] private string _editGroup = "";
@@ -226,10 +282,12 @@ public sealed partial class MainViewModel : ObservableObject
                     foreach (var chat in Chats) chat.OnTaskChanged(t);
                     Activity.Add(t.UpdatedAt, "scheduler", $"{t.Title} → {t.State}{(string.IsNullOrEmpty(t.StateReason) ? "" : " (" + t.StateReason + ")")}", t.State is TaskState.Failed or TaskState.Interrupted);
                     if (t.IsTerminal && t.ProjectId == SelectedProject?.Id) Git.RequestRefresh();
+                    if (t.WorkerSessionId != null) SetProgress(t.WorkerSessionId, t.CreatedAt, t.UpdatedAt, SessionProgress.Of(t));
                     teamCountsDirty = true;
                     break;
                 case WorkflowRecord w:
                     foreach (var chat in Chats) chat.OnWorkflowChanged(w);
+                    SetProgress(w.CoordinatorSessionId, w.CreatedAt, w.UpdatedAt, SessionProgress.Of(w));
                     break;
                 case ApprovalRequest a:
                     Approvals.OnApprovalChanged(a);
@@ -300,6 +358,8 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             var sessions = project == null ? [] : await _s.Sessions.ListSessionsAsync(project.Id);
+            var workflows = project == null ? [] : await _s.Tasks.ListWorkflowsAsync(project.Id);
+            var tasks = project == null ? [] : (await _s.Tasks.ListTasksInStatesAsync(Enum.GetValues<TaskState>())).Where(t => t.ProjectId == project.Id && t.WorkerSessionId != null).ToList();
             var teams = await _s.Agents.ListTeamsAsync();
             var agents = await _s.Agents.ListAgentsAsync();
             var files = project == null ? [] : await Task.Run(() => ProjectInspector.DiscoverInstructions(project.AllDirectories));
@@ -312,10 +372,12 @@ public sealed partial class MainViewModel : ObservableObject
                 StatusProject = project?.Name ?? "No project";
                 Teams.Clear(); foreach (var t in teams) Teams.Add(t);
                 Sessions.Clear();
-                foreach (var s in sessions.OrderByDescending(s => s.UpdatedAt))
+                foreach (var w in workflows) SetProgress(w.CoordinatorSessionId, w.CreatedAt, w.UpdatedAt, SessionProgress.Of(w));
+                foreach (var t in tasks) SetProgress(t.WorkerSessionId!, t.CreatedAt, t.UpdatedAt, SessionProgress.Of(t));
+                foreach (var (s, child) in InTreeOrder(sessions))
                 {
                     _sessionLabels[s.Id] = AgentName(s.AgentId);
-                    Sessions.Add(new SessionItemViewModel(s, AgentName(s.AgentId), this) { IsBusy = _busy.Contains(s.Id) });
+                    Sessions.Add(NewSessionItem(s, child));
                 }
                 TeamAgents.Clear();
                 var team = teams.FirstOrDefault(t => t.Id == project?.TeamId);
@@ -347,8 +409,37 @@ public sealed partial class MainViewModel : ObservableObject
     private void UpsertSession(AgentSessionRecord s)
     {
         var existing = Sessions.FirstOrDefault(x => x.Id == s.Id);
-        if (existing != null) existing.Record = s;
-        else Sessions.Insert(0, new SessionItemViewModel(s, AgentName(s.AgentId), this) { IsBusy = _busy.Contains(s.Id) });
+        if (existing != null) { existing.Record = s; return; }
+        // A new worker session goes below the last one of its coordinator session; anything else to the top.
+        var parent = s.ParentSessionId == null ? -1 : Sessions.ToList().FindIndex(x => x.Id == s.ParentSessionId);
+        if (parent < 0) { Sessions.Insert(0, NewSessionItem(s, false)); return; }
+        var at = parent + 1;
+        while (at < Sessions.Count && Sessions[at].IsChild) at++;
+        Sessions.Insert(at, NewSessionItem(s, true));
+    }
+
+    private SessionItemViewModel NewSessionItem(AgentSessionRecord s, bool child) =>
+        new(s, AgentName(s.AgentId), child, this) { IsBusy = _busy.Contains(s.Id), Progress = _progress.GetValueOrDefault(s.Id).Progress };
+
+    /// <summary>Coordinator and direct sessions by the last use of anything in them, newest first; below each coordinator its worker sessions in the order they were started.</summary>
+    internal static IEnumerable<(AgentSessionRecord Session, bool Child)> InTreeOrder(IReadOnlyList<AgentSessionRecord> sessions)
+    {
+        var ids = sessions.Select(s => s.Id).ToHashSet();
+        var children = sessions.Where(s => s.ParentSessionId != null && ids.Contains(s.ParentSessionId)).ToLookup(s => s.ParentSessionId!);
+        foreach (var root in sessions.Where(s => s.ParentSessionId == null || !ids.Contains(s.ParentSessionId)).OrderByDescending(r => children[r.Id].Select(c => c.UpdatedAt).Append(r.UpdatedAt).Max()))
+        {
+            yield return (root, false);
+            foreach (var child in children[root.Id].OrderBy(c => c.CreatedAt)) yield return (child, true);
+        }
+    }
+
+    private void SetProgress(string sessionId, DateTimeOffset from, DateTimeOffset changed, SessionProgress progress)
+    {
+        // A list read from the store can be older than a change that has already arrived.
+        if (_progress.TryGetValue(sessionId, out var known) && (known.From > from || known.From == from && known.Changed > changed)) return;
+        _progress[sessionId] = (from, changed, progress);
+        var item = Sessions.FirstOrDefault(x => x.Id == sessionId);
+        if (item != null) item.Progress = progress;
     }
 
     public async Task ReloadAgentsAsync()
@@ -460,6 +551,83 @@ public sealed partial class MainViewModel : ObservableObject
         await OpenSessionAsync(session);
     });
 
+    private const string DeleteScope = "The history is removed from Agent Workspace and cannot be restored. Files in the project and the provider's own session files are not modified.";
+
+    public Task DeleteSessionAsync(AgentSessionRecord session) => _s.RunAsync("Delete session", async () =>
+    {
+        var workers = (await _s.Sessions.ListSessionTreeAsync(session.Id)).Count(x => x.Id != session.Id);
+        var withIt = session.Kind == SessionKind.Coordinator ? $"Its workflow, the tasks of that workflow and {workers} worker session(s) are deleted with it. " : "";
+        if (!await _s.Dialogs.ConfirmAsync("Delete session", $"Delete '{(session.Title.Length > 0 ? session.Title : session.Id)}'?\n\n{withIt}{DeleteScope}", "Delete")) return;
+        var result = await _s.SessionCleanup.DeleteAsync(session.Id);
+        switch (result.Outcome)
+        {
+            case SessionDeleteOutcome.Busy:
+                _s.Notifications.Notify(NotificationSeverity.Warning, "The session is still working", "Interrupt it or wait for the turn to finish, then delete it.", "sessions"); return;
+            case SessionDeleteOutcome.UnfinishedTasks:
+                _s.Notifications.Notify(NotificationSeverity.Warning, "The session has unfinished tasks", "Cancel the tasks or wait for them to finish, then delete it.", "sessions"); return;
+        }
+        // NotFound: already gone from the database, so it only has to leave the list.
+        await ForgetSessionsAsync(result.Outcome == SessionDeleteOutcome.Deleted ? result.DeletedIds : [session.Id]);
+    });
+
+    private bool HasSelectedSessions => SelectedSessions.Count > 0;
+
+    /// <summary>Deletes the marked sessions after one question. Sessions that are working or have unfinished tasks stay.</summary>
+    [RelayCommand(CanExecute = nameof(HasSelectedSessions))]
+    private Task DeleteSelectedSessions()
+    {
+        var picked = SelectedSessions.Select(x => x.Record).ToList();
+        if (picked.Count == 1) return DeleteSessionAsync(picked[0]);
+        return _s.RunAsync("Delete sessions", async () =>
+        {
+            // A worker session goes with its coordinator session.
+            var ids = picked.Select(p => p.Id).ToHashSet();
+            var roots = picked.Where(p => p.ParentSessionId == null || !ids.Contains(p.ParentSessionId)).ToList();
+            if (roots.Count == 0) return;
+            var withThem = roots.Any(r => r.Kind == SessionKind.Coordinator) ? "A coordinator session is deleted with its workflow, the tasks of that workflow and its worker sessions. " : "";
+            if (!await _s.Dialogs.ConfirmAsync("Delete sessions", $"Delete the {picked.Count} selected sessions?\n\n{withThem}{DeleteScope}", "Delete")) return;
+            var deleted = new List<string>();
+            var kept = 0;
+            foreach (var root in roots)
+            {
+                var result = await _s.SessionCleanup.DeleteAsync(root.Id);
+                if (result.Outcome == SessionDeleteOutcome.Deleted) deleted.AddRange(result.DeletedIds);
+                else if (result.Outcome == SessionDeleteOutcome.NotFound) deleted.Add(root.Id);
+                else kept++;
+            }
+            await ForgetSessionsAsync(deleted);
+            if (kept > 0)
+                _s.Notifications.Notify(NotificationSeverity.Warning, $"{kept} session(s) were kept", "They are still working or have unfinished tasks. Interrupt them or cancel the tasks, then delete them.", "sessions");
+        });
+    }
+
+    [RelayCommand]
+    private Task CleanUpSessions() => _s.RunAsync("Clean up sessions", async () =>
+    {
+        if (SelectedProject is not { } sel) return;
+        var days = (int)Math.Clamp(CleanupDays ?? 30, 0, 3650);
+        if (!await _s.Dialogs.ConfirmAsync("Clean up sessions", $"Delete all sessions of '{sel.Name}' that were last used more than {days} day(s) ago?\n\n"
+            + "Kept: running sessions, sessions open in a tab, and sessions with unfinished tasks. A coordinator session is deleted with its workflow, the tasks of that workflow and its worker sessions, "
+            + $"and only if all of them are that old.\n\n{DeleteScope}", "Delete")) return;
+        var open = _chatsBySession.Keys.ToHashSet();
+        var result = await _s.SessionCleanup.DeleteOlderThanAsync(sel.Id, DateTimeOffset.UtcNow.AddDays(-days), open.Contains);
+        await ForgetSessionsAsync(result.DeletedIds);
+        _s.Notifications.Notify(NotificationSeverity.Info, result.DeletedIds.Count == 0 ? "No session was deleted" : $"Deleted {result.DeletedIds.Count} session(s)",
+            result.Kept > 0 ? $"{result.Kept} older session(s) were kept: running, open in a tab, used more recently by a worker, or with unfinished tasks." : "", "sessions");
+    });
+
+    private async Task ForgetSessionsAsync(IReadOnlyCollection<string> ids)
+    {
+        if (ids.Count == 0) return;
+        await Tasks.LoadAsync(SelectedProject?.Project.Id); // tasks of a deleted workflow are gone
+        _s.Pump.Post(() =>
+        {
+            foreach (var chat in Chats.Where(c => ids.Contains(c.SessionId)).ToList()) CloseChat(chat);
+            foreach (var item in Sessions.Where(x => ids.Contains(x.Id)).ToList()) Sessions.Remove(item);
+            foreach (var id in ids) { _sessionLabels.TryRemove(id, out _); _busy.Remove(id); _progress.Remove(id); }
+        });
+    }
+
     public void ShowTask(string taskId) { ShowRight = true; RightTabIndex = 1; Tasks.Select(taskId); }
 
     public void CloseChat(ChatViewModel chat)
@@ -515,10 +683,10 @@ public sealed partial class MainViewModel : ObservableObject
         _s.Pump.Post(() => { if (check == Volatile.Read(ref _providerCheck)) ProviderStatus = string.Join("   ", parts); });
     }
 
-    /// <summary>OpenCode is optional: a problem with it matters only once an endpoint is configured or an agent uses it.</summary>
+    /// <summary>OpenCode is optional: a problem with it matters only once an endpoint is configured or an enabled agent uses it. The built-in local agents do.</summary>
     private async Task<bool> IsNeededAsync(string providerId)
     {
         if (!SettingsService.UsesOpenCode(providerId) || _s.Settings.Current.CustomEndpoints.Count > 0) return true;
-        return (await _s.Agents.ListAgentsAsync()).Any(a => SettingsService.UsesOpenCode(a.ProviderId) || a.Fallbacks.Any(f => SettingsService.UsesOpenCode(f.ProviderId)));
+        return (await _s.Agents.ListAgentsAsync()).Any(a => a.Enabled && (SettingsService.UsesOpenCode(a.ProviderId) || a.Fallbacks.Any(f => SettingsService.UsesOpenCode(f.ProviderId))));
     }
 }

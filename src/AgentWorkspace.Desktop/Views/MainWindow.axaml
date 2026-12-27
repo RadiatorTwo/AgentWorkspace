@@ -65,8 +65,8 @@
                 </ListBox.ItemTemplate>
               </ListBox>
               <Expander Grid.Row="1" Header="Project settings" HorizontalAlignment="Stretch" IsVisible="{Binding HasProject}" Padding="10,6">
-                <ScrollViewer MaxHeight="430">
-                  <StackPanel Spacing="4">
+                <ScrollViewer MaxHeight="600">
+                  <StackPanel Spacing="4" Margin="0,0,16,0">
                     <TextBlock Text="NAME" Classes="section" />
                     <TextBox Text="{Binding EditName}" />
                     <TextBlock Text="GROUP" Classes="section" />
@@ -112,36 +112,50 @@
             </Grid>
           </TabItem>
           <TabItem Header="Sessions">
-            <Grid RowDefinitions="Auto,*">
+            <Grid RowDefinitions="Auto,*,Auto">
               <Button Content="New coordinator session" Margin="8" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Command="{Binding NewCoordinatorSessionCommand}" IsEnabled="{Binding HasProject}" />
-              <ListBox Grid.Row="1" ItemsSource="{Binding Sessions}">
+              <ListBox Grid.Row="1" ItemsSource="{Binding Sessions}" SelectionMode="Multiple" SelectedItems="{Binding SelectedSessions}">
+                <ListBox.KeyBindings>
+                  <KeyBinding Gesture="Delete" Command="{Binding DeleteSelectedSessionsCommand}" />
+                </ListBox.KeyBindings>
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:SessionItemViewModel">
-                    <Grid ColumnDefinitions="Auto,*,Auto">
-                      <Ellipse Classes="dot" Classes.running="{Binding IsBusy}" Margin="0,0,8,0" />
-                      <StackPanel Grid.Column="1">
-                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                    <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto">
+                      <TextBlock Text="└" Classes="dim" Width="18" VerticalAlignment="Center" IsVisible="{Binding IsChild}" />
+                      <Ellipse Grid.Column="1" Classes="dot" Classes.running="{Binding IsRunning}" Classes.waiting="{Binding NeedsAttention}" Classes.done="{Binding IsDone}" Classes.failed="{Binding IsFailed}" Margin="0,0,8,0" ToolTip.Tip="{Binding StatusText}" />
+                      <StackPanel Grid.Column="2">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" Classes.strong="{Binding IsCoordinator}" />
                         <TextBlock Text="{Binding Subtitle}" Classes="dim small" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
-                      <Button Grid.Column="2" Classes="subtle" Content="Open" Command="{Binding OpenCommand}" />
+                      <Button Grid.Column="3" Classes="subtle" Content="Open" Command="{Binding OpenCommand}" />
+                      <Button Grid.Column="4" Classes="subtle" Content="✕" Command="{Binding DeleteCommand}" IsEnabled="{Binding !IsBusy}" Margin="0,0,12,0" ToolTip.Tip="Delete this session…" />
                     </Grid>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
+              <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource PanelBorderBrush}" Padding="8,6" IsVisible="{Binding HasProject}">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*" RowDefinitions="Auto,Auto">
+                  <Button Grid.ColumnSpan="4" Content="Delete selected…" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Margin="0,0,0,6" Command="{Binding DeleteSelectedSessionsCommand}" ToolTip.Tip="Deletes the sessions marked in the list (Ctrl or Shift and click marks several; Del does the same). Asks once." />
+                  <TextBlock Grid.Row="1" Classes="dim small" Text="Unused for" VerticalAlignment="Center" />
+                  <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding CleanupDays}" Minimum="0" Maximum="3650" Increment="1" FormatString="0" ShowButtonSpinner="False" Width="52" Margin="6,0" />
+                  <TextBlock Grid.Row="1" Grid.Column="2" Classes="dim small" Text="days" VerticalAlignment="Center" />
+                  <Button Grid.Row="1" Grid.Column="3" Content="Clean up…" HorizontalAlignment="Right" Command="{Binding CleanUpSessionsCommand}" ToolTip.Tip="Deletes the sessions of this project that were not used for that long. Asks first." />
+                </Grid>
+              </Border>
             </Grid>
           </TabItem>
           <TabItem Header="Team">
             <Grid RowDefinitions="Auto,*">
               <TextBlock Text="{Binding TeamName}" FontWeight="SemiBold" Margin="10,8" />
               <ScrollViewer Grid.Row="1">
-                <ItemsControl ItemsSource="{Binding TeamAgents}" Margin="8,0">
+                <ItemsControl ItemsSource="{Binding TeamAgents}" Margin="8,0,16,0">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:AgentItemViewModel">
                       <Border Classes="card" Margin="0,0,0,6">
                         <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto">
                           <Ellipse Classes="dot" Classes.running="{Binding IsActive}" Margin="0,0,8,0" />
                           <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                          <Button Grid.Column="2" Grid.RowSpan="2" Classes="subtle" Content="Chat" Command="{Binding StartChatCommand}" ToolTip.Tip="Start a direct session with this agent. Writes and commands always ask for approval in direct sessions." />
+                          <Button Grid.Column="2" Grid.RowSpan="2" Classes="subtle" Content="Chat" Command="{Binding StartChatCommand}" IsEnabled="{Binding CanChat}" ToolTip.Tip="Start a direct session with this agent. It runs with the agent's permissions." />
                           <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="{Binding Role}" Classes="small" />
                             <TextBlock Text="{Binding ActiveText}" Classes="info small" />
@@ -287,7 +301,7 @@
             </TabItem>
             <TabItem Header="{Binding Approvals.Header}">
               <ScrollViewer>
-                <StackPanel Margin="10,6" Spacing="6">
+                <StackPanel Margin="10,6,16,6" Spacing="6">
                   <TextBlock Classes="dim" Text="No approval or question is waiting. Requests stay here until you decide; they never time out into a default answer." IsVisible="{Binding !Approvals.HasPending}" />
                   <ItemsControl ItemsSource="{Binding Approvals.Questions}">
                     <ItemsControl.ItemTemplate>

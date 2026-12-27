@@ -26,6 +26,7 @@ public static class OrchestratorTools
             ["file_scope"] = StrArray("Advisory list of files/directories the task should confine itself to."),
             ["completion_criteria"] = Str("How the worker knows it is done.", 10000),
             ["idempotency_key"] = Str("Stable key; repeating a call with the same key returns the existing task instead of creating another.", 200),
+            ["exclusive"] = new JsonObject { ["type"] = "boolean", ["description"] = "Run this task alone, for a benchmark or another measurement: it starts when no other task runs, and no other task starts until it has finished. Default false." },
         };
         if (batch) p["key"] = Str("Local key to reference this task from depends_on within the same batch.", 100);
         return p;
@@ -35,7 +36,7 @@ public static class OrchestratorTools
 
     public static IReadOnlyList<McpToolDefinition> All { get; } =
     [
-        new("list_agents", "List the agents of the current team that can be assigned tasks, with their roles and current load.", Obj(new JsonObject())),
+        new("list_agents", "List the agents of the current team that can be assigned tasks, with their roles, what they may do (write, run commands, commit, push), priority, execution (foreground or background) and current load. Disabled agents are not listed.", Obj(new JsonObject())),
         new("get_agent_status", "Get current state of one agent: running and queued tasks.", Obj(new JsonObject { ["agent_id"] = Str("Agent ID.", 200) }, "agent_id")),
         new("create_task", "Persist a task WITHOUT scheduling it. Use delegate_task with task_id to schedule it later. Returns the task ID.", Obj(TaskProps(false), "agent_id", "title", "instructions")),
         new("delegate_task", "Assign work to an agent. Either pass task_id of a task from create_task, or the full task fields to create and schedule in one step. Returns immediately with the task ID; the task runs in the background.",
@@ -57,7 +58,7 @@ public static class OrchestratorTools
             Obj(new JsonObject { ["task_id"] = Str("Task to review.", 200), ["reviewer_agent_id"] = Str("Agent that reviews (must differ from the author).", 200), ["instructions"] = Str("What to verify.", 20000) }, "task_id", "reviewer_agent_id")),
         new("request_user_input", "Ask the user for a decision. The request is persisted and shown to the user; end your turn afterwards. You are resumed with the answer.",
             Obj(new JsonObject { ["question"] = Str("The question.", 5000), ["options"] = StrArray("Optional answer choices.", 10) }, "question")),
-        new("complete_workflow", "Request completion of the current workflow. Rejected while tasks, reviews or user input are still pending.", Obj(new JsonObject { ["summary"] = Str("Final summary for the user.", 50000) }, "summary")),
+        new("complete_workflow", "Request completion of the current workflow. Rejected while tasks, reviews or user input are still pending, and, if the user requires independent review, while a completed write task has no later completed review by another agent.", Obj(new JsonObject { ["summary"] = Str("Final summary for the user.", 50000) }, "summary")),
     ];
 
     public static IReadOnlySet<string> CoordinatorToolNames { get; } = All.Select(t => t.Name).ToHashSet();

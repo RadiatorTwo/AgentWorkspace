@@ -2,6 +2,9 @@ namespace AgentWorkspace.Core.Domain;
 
 public enum AgentRoleType { Coordinator, Worker, Reviewer, Assistant }
 
+/// <summary>Order in which queued tasks of different agents start. The priority of a single task counts first.</summary>
+public enum AgentPriority { Low, Normal, High }
+
 /// <summary>One entry of an agent's fallback chain. Empty model or effort = provider default.</summary>
 public sealed record AgentFallback(string ProviderId, string Model = "", string Effort = "")
 {
@@ -27,6 +30,11 @@ public sealed record AgentDefinition
     public string Prompt { get; init; } = "";
     public Permissions.PermissionPolicy Permissions { get; init; } = Core.Permissions.PermissionPolicy.ReadOnly;
     public int MaxConcurrency { get; init; } = 1;
+    public AgentPriority Priority { get; init; } = AgentPriority.Normal;
+    /// <summary>Tasks of this agent start after those of foreground agents and take no global or project slot. The limit of their provider still applies.</summary>
+    public bool Background { get; init; }
+    /// <summary>A disabled agent gets no tasks and no sessions. It keeps its place in its teams.</summary>
+    public bool Enabled { get; init; } = true;
     public string? ProjectId { get; init; }
     public string? TemplateId { get; init; }
     /// <summary>Tried in this order when the provider above is at its usage limit or unreachable.</summary>
@@ -85,6 +93,12 @@ public sealed record AgentSessionRecord
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }
 }
+
+/// <summary>Busy: a turn is running in the session or one of its workers. UnfinishedTasks: a task of its workflow, or the task a worker session runs, has not reached a final state.</summary>
+public enum SessionDeleteOutcome { Deleted, NotFound, Busy, UnfinishedTasks }
+
+/// <param name="DeletedIds">The session and every worker session removed with it; empty unless the outcome is Deleted.</param>
+public sealed record SessionDeleteResult(SessionDeleteOutcome Outcome, IReadOnlyList<string> DeletedIds);
 
 public enum MessageRole { User, Assistant, System, Orchestrator, Tool }
 

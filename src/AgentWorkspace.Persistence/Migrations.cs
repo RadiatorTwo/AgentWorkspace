@@ -74,6 +74,12 @@ internal static class Migrations
         ALTER TABLE task_attempts ADD COLUMN limit_cut INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE task_attempts ADD COLUMN observed_json TEXT NOT NULL DEFAULT '[]';
         """,
+        """
+        ALTER TABLE agents ADD COLUMN priority TEXT NOT NULL DEFAULT 'Normal';
+        ALTER TABLE agents ADD COLUMN background INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE agents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE tasks ADD COLUMN exclusive INTEGER NOT NULL DEFAULT 0;
+        """,
     ];
 
     public static void Apply(SqliteConnection c, int upTo = int.MaxValue)

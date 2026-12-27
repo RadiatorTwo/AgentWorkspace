@@ -30,6 +30,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
         public required TaskRecord Task { get; init; }
         public required string ProviderId { get; init; }
         public required IReadOnlyList<string> Roots { get; init; }
+        /// <summary>Of a background agent: takes no global or project slot.</summary>
+        public bool Background { get; init; }
         public CancellationTokenSource Cts { get; } = new();
         public string? CancelReason { get; set; }
         public bool UserInterrupt { get; set; }
@@ -104,7 +106,13 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 catch (IllegalTransitionException) { /* cancelled or held since it was listed; leave it as it is */ }
             }
         }
-        var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false)).OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).ToList();
+        var all = await agents.ListAgentsAsync().ConfigureAwait(false);
+        AgentDefinition? Of(TaskRecord t) => all.FirstOrDefault(a => a.Id == t.AgentId) is { } template ? AgentOverrides.Effective(template, all, t.ProjectId) : null;
+        // The priority of the task counts first. Among equals, foreground agents go before background ones, then the agent's own priority, then age.
+        var queued = (await store.ListTasksInStatesAsync(TaskState.Queued).ConfigureAwait(false))
+            .Select(t => (Task: t, Agent: Of(t)))
+            .OrderByDescending(x => x.Task.Priority).ThenBy(x => x.Agent?.Background == true).ThenByDescending(x => x.Agent?.Priority ?? AgentPriority.Normal).ThenBy(x => x.Task.CreatedAt)
+            .Select(x => x.Task).ToList();
         var waits = new Dictionary<string, QueueWait>();
         foreach (var id in _loggedSkips.Keys.Except(queued.Select(t => t.Id)).ToList()) _loggedSkips.Remove(id);
         try { await DispatchQueuedAsync(queued, waits).ConfigureAwait(false); }
@@ -135,12 +143,25 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             return;
         }
         var blockedWriters = new List<(IReadOnlyList<string> Roots, TaskRecord Task)>();
+        TaskRecord? exclusiveAhead = null;
         foreach (var t in queued)
         {
             if (_running.ContainsKey(t.Id)) continue;
-            if (_running.Count >= options.GlobalConcurrency)
+            // An exclusive task (a benchmark) runs alone. While one runs or waits for the others to finish, nothing else starts.
+            if (_running.Values.FirstOrDefault(r => r.Task.Exclusive) is { } measuring)
             {
-                waits[t.Id] = new QueueWait("Waiting for free slot", $"All {options.GlobalConcurrency} global task slots are in use.");
+                waits[t.Id] = new QueueWait("Waiting for exclusive task", $"\"{Short(measuring.Task.Title)}\" runs alone; other tasks start when it has finished.");
+                continue;
+            }
+            if (exclusiveAhead != null)
+            {
+                waits[t.Id] = new QueueWait("Waiting for exclusive task", $"\"{Short(exclusiveAhead.Title)}\" runs alone and goes first.");
+                continue;
+            }
+            if (t.Exclusive && !_running.IsEmpty)
+            {
+                exclusiveAhead = t;
+                waits[t.Id] = new QueueWait("Waiting for running tasks", $"Runs alone; {_running.Count} running task(s) finish first, and no other task starts meanwhile.");
                 continue;
             }
             var agent = await AgentOverrides.GetEffectiveAsync(agents, t.AgentId, t.ProjectId).ConfigureAwait(false);
@@ -148,6 +169,19 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             if (agent == null || project == null)
             {
                 await FinishWithoutRunAsync(t, TaskState.Failed, "failed", agent == null ? $"agent {t.AgentId} no longer exists" : "project no longer exists").ConfigureAwait(false);
+                continue;
+            }
+            if (!agent.Enabled)
+            {
+                waits[t.Id] = new QueueWait("Agent disabled", $"{agent.Name} is disabled. Enable it in Settings > Agents, or cancel the task.");
+                continue;
+            }
+            // Tasks of background agents take no global or project slot: they must not hold up foreground work. The limit of their provider applies.
+            var background = agent.Background;
+            var foreground = _running.Values.Count(r => !r.Background);
+            if (!background && foreground >= options.GlobalConcurrency)
+            {
+                waits[t.Id] = new QueueWait("Waiting for free slot", $"All {options.GlobalConcurrency} global task slots are in use.");
                 continue;
             }
             var session = t.WorkerSessionId != null ? await sessions.GetSessionAsync(t.WorkerSessionId).ConfigureAwait(false) : null;
@@ -173,9 +207,10 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
             // From here on the agent is the one that runs: its provider, model and effort are those of the chosen entry.
             agent = agent with { ProviderId = chosen.ProviderId, Model = chosen.Model, Effort = chosen.Effort };
             var active = _running.Values.ToList();
-            if (active.Count(r => string.Equals(r.ProviderId, agent.ProviderId, StringComparison.OrdinalIgnoreCase)) >= options.PerProviderConcurrency)
+            var providerLimit = options.ProviderLimit(agent.ProviderId);
+            if (active.Count(r => string.Equals(r.ProviderId, agent.ProviderId, StringComparison.OrdinalIgnoreCase)) >= providerLimit)
             {
-                waits[t.Id] = new QueueWait("Waiting for free slot", $"Provider {agent.ProviderId} already runs {options.PerProviderConcurrency} task(s), its limit.");
+                waits[t.Id] = new QueueWait("Waiting for free slot", $"Provider {agent.ProviderId} already runs {providerLimit} task(s), its limit.");
                 continue;
             }
             if (active.FirstOrDefault(r => r.Task.AgentId == agent.Id) is { } sameAgent && active.Count(r => r.Task.AgentId == agent.Id) >= Math.Max(1, agent.MaxConcurrency))
@@ -183,7 +218,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 waits[t.Id] = new QueueWait("Waiting for agent", $"{agent.Name} is busy with \"{Short(sameAgent.Task.Title)}\".");
                 continue;
             }
-            if (active.Count(r => r.Task.ProjectId == project.Id) >= options.PerProjectConcurrency)
+            if (!background && active.Count(r => !r.Background && r.Task.ProjectId == project.Id) >= options.PerProjectConcurrency)
             {
                 waits[t.Id] = new QueueWait("Waiting for free slot", $"This project already runs {options.PerProjectConcurrency} task(s), its limit.");
                 continue;
@@ -205,6 +240,8 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
                 continue;
             }
             await DispatchAsync(t, agent, choice.ReusesSession ? session : null, project, roots).ConfigureAwait(false);
+            // Nothing may start beside an exclusive task, in this pass either.
+            if (t.Exclusive && _running.ContainsKey(t.Id)) exclusiveAhead = t;
         }
     }
 
@@ -242,7 +279,7 @@ public sealed class TaskScheduler(ITaskStore store, IAgentStore agents, IProject
     /// <param name="session">The session to continue, or null to start a new one, which then replaces the task's worker session.</param>
     private async Task DispatchAsync(TaskRecord t, AgentDefinition agent, AgentSessionRecord? session, Project project, IReadOnlyList<string> roots)
     {
-        var entry = new Running { Task = t, ProviderId = agent.ProviderId, Roots = roots };
+        var entry = new Running { Task = t, ProviderId = agent.ProviderId, Roots = roots, Background = agent.Background };
         if (!_running.TryAdd(t.Id, entry)) return;
         try
         {

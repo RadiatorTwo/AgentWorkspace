@@ -24,12 +24,22 @@ public sealed class OpenCodeMapperState
     /// <summary>Later updates of a call leave out its name and kind.</summary>
     internal Dictionary<string, ToolCall> Tools { get; } = [];
     internal List<(string Id, StringBuilder Text)> Messages { get; } = [];
+    /// <summary>Thought chunks received since the last message chunk or tool call. OpenCode sends a thought a few characters at a time.</summary>
+    internal StringBuilder Thought { get; } = new();
+
+    /// <summary>The collected thought as one event, or nothing when there is none. Empties the buffer.</summary>
+    internal IEnumerable<AgentEvent> TakeThought()
+    {
+        var text = Thought.ToString().Trim();
+        Thought.Clear();
+        return text.Length > 0 ? [new ReasoningSummary(text)] : [];
+    }
 
     internal void EndTurn()
     {
         LastAgentMessage = ""; InterruptRequested = false; RejectedSummary = null; UsageLimit = null;
         CostBaseline = CostUsd ?? CostBaseline; CostUsd = null;
-        Tools.Clear(); Messages.Clear();
+        Tools.Clear(); Messages.Clear(); Thought.Clear();
     }
 }
 
@@ -39,7 +49,11 @@ public static class OpenCodeEventMapper
     /// <param name="update"><c>params.update</c> of a <c>session/update</c> notification.</param>
     public static IEnumerable<AgentEvent> MapUpdate(JsonElement update, OpenCodeMapperState s)
     {
-        switch (Str(update, "sessionUpdate"))
+        var kind = Str(update, "sessionUpdate");
+        // A thought ends where the answer or a tool call begins; usage and session notices arrive in the middle of one.
+        if (kind is "agent_message_chunk" or "tool_call" or "tool_call_update")
+            foreach (var e in s.TakeThought()) yield return e;
+        switch (kind)
         {
             case "agent_message_chunk":
                 if (Str(Prop(update, "content"), "text") is { Length: > 0 } text)
@@ -52,7 +66,7 @@ public static class OpenCodeEventMapper
                 }
                 break;
             case "agent_thought_chunk":
-                if (Str(Prop(update, "content"), "text") is { Length: > 0 } thought) yield return new ReasoningSummary(thought);
+                s.Thought.Append(Str(Prop(update, "content"), "text"));
                 break;
             case "tool_call":
                 Remember(update, s);
@@ -90,6 +104,7 @@ public static class OpenCodeEventMapper
     /// <summary>Maps the answer to <c>session/prompt</c>, which ends the turn.</summary>
     public static IEnumerable<AgentEvent> MapPromptResult(JsonElement result, OpenCodeMapperState s)
     {
+        foreach (var e in s.TakeThought()) yield return e;
         foreach (var (id, text) in s.Messages) yield return new MessageCompleted(id, text.ToString());
         var usage = Prop(result, "usage");
         if (usage.ValueKind == JsonValueKind.Object)
@@ -109,6 +124,7 @@ public static class OpenCodeEventMapper
     /// <summary>Ends a turn the user interrupted and OpenCode answered with an error. The error is a consequence of the interrupt, not a failure of the provider.</summary>
     public static IEnumerable<AgentEvent> MapInterrupted(OpenCodeMapperState s)
     {
+        foreach (var e in s.TakeThought()) yield return e;
         foreach (var (id, text) in s.Messages) yield return new MessageCompleted(id, text.ToString());
         var final = s.LastAgentMessage;
         s.EndTurn();
@@ -119,6 +135,7 @@ public static class OpenCodeEventMapper
     /// <param name="now">When the error was reported; a retry time counts from then.</param>
     public static IEnumerable<AgentEvent> MapPromptError(AcpError e, OpenCodeMapperState s, DateTimeOffset now)
     {
+        foreach (var thought in s.TakeThought()) yield return thought;
         var kind = Classify(e);
         if (kind == ProviderErrorKind.UsageLimit)
             yield return new UsageLimitStatus("", true, e.RetryAfterMs is { } ms and > 0 ? now.AddMilliseconds(ms) : null, JsonSerializer.Serialize(e));

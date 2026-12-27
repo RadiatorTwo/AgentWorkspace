@@ -73,6 +73,11 @@
                       </StackPanel>
                       <SelectableTextBlock Text="{Binding Status}" TextWrapping="Wrap" />
                       <TextBlock Text="{Binding LimitText}" Classes="warning" TextWrapping="Wrap" IsVisible="{Binding LimitText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                      <TextBlock Text="TASKS AT THE SAME TIME" Classes="section" />
+                      <StackPanel Orientation="Horizontal" Spacing="10">
+                        <NumericUpDown Value="{Binding Concurrency}" Minimum="1" Maximum="32" Increment="1" FormatString="0" Width="130" />
+                        <TextBlock Text="{Binding ConcurrencyHint}" Classes="dim small" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="560" />
+                      </StackPanel>
                       <TextBlock Text="CAPABILITIES (AS VERIFIED BY THE ADAPTER)" Classes="section" />
                       <ItemsControl ItemsSource="{Binding Capabilities}">
                         <ItemsControl.ItemsPanel>
@@ -122,6 +127,8 @@
               <Button Content="New" Margin="0,0,6,6" Command="{Binding NewAgentCommand}" />
               <Button Content="Duplicate" Margin="0,0,6,6" Command="{Binding DuplicateAgentCommand}" />
               <Button Content="Delete…" Margin="0,0,6,6" Command="{Binding DeleteAgentCommand}" />
+              <Button Content="Reset selected…" Margin="0,0,6,6" Command="{Binding ResetAgentCommand}" ToolTip.Tip="Writes the built-in configuration back over the selected agent, if it is one of the nine built-in ones. Asks first." />
+              <Button Content="Reset all agents…" Margin="0,0,6,6" Command="{Binding ResetAllAgentsCommand}" ToolTip.Tip="Deletes ALL agents and teams, your own included, and creates the nine built-in agents and their team again. Asks first." />
               <Button Content="Project override" Margin="0,0,6,6" Command="{Binding CreateOverrideCommand}" IsEnabled="{Binding HasProject}" ToolTip.Tip="Create a variant of the selected template that only applies to the currently selected project" />
               <Button Content="Import…" Margin="0,0,6,6" Command="{Binding ImportRolesCommand}" />
               <Button Content="Export…" Margin="0,0,6,6" Command="{Binding ExportRolesCommand}" />
@@ -158,6 +165,20 @@
                   <AutoCompleteBox Text="{Binding Effort}" ItemsSource="{Binding EffortOptions}" MinimumPrefixLength="0" FilterMode="None" />
                 </StackPanel>
               </Grid>
+              <Grid ColumnDefinitions="*,*,*" ColumnSpacing="10">
+                <StackPanel>
+                  <TextBlock Text="PRIORITY" Classes="section" />
+                  <ComboBox ItemsSource="{x:Static vm:AgentEditorItem.Priorities}" SelectedItem="{Binding Priority}" HorizontalAlignment="Stretch" ToolTip.Tip="Among queued tasks with the same task priority, agents with a higher priority start first." />
+                </StackPanel>
+                <StackPanel Grid.Column="1">
+                  <TextBlock Text="EXECUTION" Classes="section" />
+                  <CheckBox IsChecked="{Binding Background}" Content="Background" ToolTip.Tip="Tasks of a background agent start after those of foreground agents and take no global or project slot. The limit of the provider still applies." />
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                  <TextBlock Text="AVAILABILITY" Classes="section" />
+                  <CheckBox IsChecked="{Binding Enabled}" Content="Enabled" ToolTip.Tip="A disabled agent gets no tasks and no sessions. It keeps its place in its teams." />
+                </StackPanel>
+              </Grid>
               <TextBlock Text="FALLBACKS" Classes="section" />
               <TextBlock Text="Used for worker tasks when a provider is at its usage limit or unreachable." Classes="dim small" TextWrapping="Wrap" />
               <TextBlock Text="Fallbacks currently apply to worker tasks only." Classes="dim small" TextWrapping="Wrap" IsVisible="{Binding IsCoordinator}" />
@@ -181,6 +202,7 @@
               <Button Content="+ Add fallback" Command="{Binding AddFallbackCommand}" />
               <TextBlock Text="{Binding Validation}" Classes="warning" TextWrapping="Wrap" />
               <TextBlock Text="ROLE PROMPT" Classes="section" />
+              <TextBlock Text="The shared prompt (tab Teams) comes before it, the project's instructions after it. The first line is what the coordinator sees as this agent's responsibility." Classes="dim small" TextWrapping="Wrap" />
               <TextBox Text="{Binding Prompt}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="150" MaxHeight="300" FontFamily="{StaticResource MonoFont}" FontSize="12" />
               <TextBlock Text="PERMISSIONS — REQUESTED LEVEL AND WHAT THE PROVIDER ACTUALLY ENFORCES" Classes="section" />
               <ItemsControl ItemsSource="{Binding Permissions}">
@@ -215,6 +237,7 @@
             </ListBox>
             <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6" Margin="0,8,0,0">
               <Button Content="New" Command="{Binding NewTeamCommand}" />
+              <Button Content="Duplicate" Command="{Binding DuplicateTeamCommand}" />
               <Button Content="Delete…" Command="{Binding DeleteTeamCommand}" />
             </StackPanel>
           </Grid>
@@ -240,6 +263,16 @@
               </ComboBox>
               <TextBlock Text="{Binding Validation}" Classes="warning" TextWrapping="Wrap" />
               <Button Classes="accent" Content="Save team" Margin="0,10,0,0" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SaveTeamCommand}" />
+              <TextBlock Text="RESET" Classes="section" Margin="0,16,0,0" />
+              <TextBlock Text="Deletes all agents and teams, your own included, and creates the nine built-in agents and the Static Recompilation Team again." Classes="dim small" TextWrapping="Wrap" />
+              <Button Content="Reset all agents…" HorizontalAlignment="Left" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).ResetAllAgentsCommand}" />
+              <TextBlock Text="SHARED PROMPT — RULES FOR EVERY AGENT" Classes="section" Margin="0,16,0,0" />
+              <TextBlock Text="Put in front of each agent's role prompt when a session starts. Stored once, not in the agents." Classes="dim small" TextWrapping="Wrap" />
+              <TextBox Text="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SharedPrompt}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="150" MaxHeight="300" FontFamily="{StaticResource MonoFont}" FontSize="12" />
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <Button Classes="accent" Content="Save shared prompt" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).SaveSharedPromptCommand}" />
+                <Button Content="Show built-in text" Command="{Binding $parent[Window].((vm:SettingsViewModel)DataContext).ResetSharedPromptCommand}" />
+              </StackPanel>
             </StackPanel>
           </ScrollViewer>
         </Grid>
@@ -253,13 +286,15 @@
             <Grid ColumnDefinitions="300,160" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
               <TextBlock Text="Worker tasks overall" VerticalAlignment="Center" />
               <NumericUpDown Grid.Column="1" Value="{Binding GlobalConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
-              <TextBlock Grid.Row="1" Text="Worker tasks per provider" VerticalAlignment="Center" />
+              <TextBlock Grid.Row="1" Text="Worker tasks per provider (unless set on the provider)" VerticalAlignment="Center" />
               <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding PerProviderConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
               <TextBlock Grid.Row="2" Text="Worker tasks per project" VerticalAlignment="Center" />
               <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding PerProjectConcurrency}" Minimum="1" Maximum="32" FormatString="0" />
             </Grid>
             <TextBlock TextWrapping="Wrap" Classes="dim small" Text="A coordinator waiting for results never occupies a worker slot. Read tasks run in parallel; one writer at a time per overlapping directory tree." />
+            <TextBlock TextWrapping="Wrap" Classes="dim small" Text="Tasks of background agents take none of the overall and per-project slots; only the limit of their provider holds them back. A task marked exclusive (a benchmark) runs alone." />
             <CheckBox IsChecked="{Binding AllowParallelWriters}" Content="Allow parallel writers when tasks declare disjoint file scopes (off by default; scopes are advisory, not enforced by providers)" />
+            <CheckBox IsChecked="{Binding RequireIndependentReview}" Content="A workflow can only be completed when every completed write task was followed by a completed review of another agent" />
             <TextBlock Text="BUDGETS — THEY STOP RUNAWAY LOOPS, THEY ARE NOT ROUND LIMITS" Classes="section" />
             <Grid ColumnDefinitions="300,160" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="6">
               <TextBlock Text="Tasks per workflow" VerticalAlignment="Center" />

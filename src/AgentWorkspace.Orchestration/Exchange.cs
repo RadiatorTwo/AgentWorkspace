@@ -52,7 +52,7 @@ public static class RolesExchange
             if (map.ContainsKey(a.Id)) { errors.Add($"Duplicate agent id '{a.Id}' was skipped."); continue; }
             if (!knownProviderIds.Contains(a.ProviderId ?? "")) { errors.Add($"Agent '{a.Name}': unknown provider '{a.ProviderId}'."); continue; }
             if (a.Permissions == null) { errors.Add($"Agent '{a.Name}': missing permissions."); continue; }
-            if (!Enum.IsDefined(a.RoleType) || Enum.GetValues<PermissionCategory>().Any(c => !Enum.IsDefined(a.Permissions.Get(c)))) { errors.Add($"Agent '{a.Name}': invalid role type or permission level."); continue; }
+            if (!Enum.IsDefined(a.RoleType) || !Enum.IsDefined(a.Priority) || Enum.GetValues<PermissionCategory>().Any(c => !Enum.IsDefined(a.Permissions.Get(c)))) { errors.Add($"Agent '{a.Name}': invalid role type or permission level."); continue; }
             var id = keepIds ? a.Id : Ids.New("agent");
             map[a.Id] = id;
             agents.Add(a with { Id = id, ProjectId = null, TemplateId = null, MaxConcurrency = Math.Clamp(a.MaxConcurrency, 1, 16), Model = a.Model ?? "", Effort = a.Effort ?? "", Prompt = a.Prompt ?? "", ModelPreference = a.ModelPreference ?? "", Fallbacks = AgentFallback.Normalize(a.Fallbacks) });

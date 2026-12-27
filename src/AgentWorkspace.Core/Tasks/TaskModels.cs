@@ -69,6 +69,8 @@ public sealed record TaskRecord
     /// <summary>Attempts cut short by a usage limit or an unreachable provider and restarted; they do not count against the attempt budget.</summary>
     public int LimitRestarts { get; init; }
     public string? ContinuesTaskId { get; init; }
+    /// <summary>Runs alone: it starts only when no other task runs, and no other task starts while it runs. For benchmarks and other measurements.</summary>
+    public bool Exclusive { get; init; }
     public int CountedAttempts => AttemptCount - LimitRestarts;
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset UpdatedAt { get; init; }

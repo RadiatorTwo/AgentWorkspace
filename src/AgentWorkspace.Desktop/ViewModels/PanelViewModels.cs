@@ -90,10 +90,16 @@ public sealed partial class TaskMonitorViewModel(AppServices s, MainViewModel ow
         var primaries = projectId == null ? [] : agents.Where(a => !AgentOverrides.IsOverride(a)).ToDictionary(a => a.Id, a => AgentOverrides.Effective(a, agents, projectId).ProviderId);
         s.Pump.Post(() =>
         {
+            // A change that arrived while the list was read is newer than what was read; without this a task that finished meanwhile stays "Running".
+            var shown = _byId.Values.ToDictionary(v => v.Id, v => v.Record);
             Items.Clear(); _byId.Clear(); Selected = null;
             _primaryProviders = primaries;
             foreach (var session in sessions) OnSessionChanged(session);
-            foreach (var t in all) { var vm = new TaskItemViewModel { Id = t.Id }; vm.Update(t, owner.AgentName(t.AgentId)); _byId[t.Id] = vm; Items.Add(vm); }
+            foreach (var read in all)
+            {
+                var t = shown.TryGetValue(read.Id, out var known) && known.UpdatedAt > read.UpdatedAt ? known : read;
+                var vm = new TaskItemViewModel { Id = t.Id }; vm.Update(t, owner.AgentName(t.AgentId)); _byId[t.Id] = vm; Items.Add(vm);
+            }
             foreach (var vm in Items) Apply(vm, vm.Record); // second pass: wait details name other tasks
             Recount();
         });

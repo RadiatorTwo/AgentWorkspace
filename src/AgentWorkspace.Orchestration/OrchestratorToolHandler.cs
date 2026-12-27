@@ -53,7 +53,8 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
         caller = AgentOverrides.Effective(caller, all, project.Id);
         if (caller.Permissions.Delegation == PermissionLevel.Deny) throw new ToolException("unauthorized", "This agent is not permitted to delegate.");
         var team = project.TeamId == null ? null : await agents.GetTeamAsync(project.TeamId).ConfigureAwait(false);
-        var members = team == null ? [] : all.Where(a => team.MemberAgentIds.Contains(a.Id) && a.Id != caller.Id).Select(a => AgentOverrides.Effective(a, all, project.Id)).ToList();
+        // A disabled agent cannot be assigned anything; to the coordinator it does not exist.
+        var members = team == null ? [] : all.Where(a => team.MemberAgentIds.Contains(a.Id) && a.Id != caller.Id).Select(a => AgentOverrides.Effective(a, all, project.Id)).Where(a => a.Enabled).ToList();
         var wf = await engine.Value.GetOrCreateWorkflowAsync(session).ConfigureAwait(false);
         return new Ctx(scope, wf, project, members, caller);
     }
@@ -62,6 +63,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
 
     private static string Req(JsonElement a, string n) => a.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String && v.GetString()!.Trim().Length > 0 ? v.GetString()! : throw new ToolException("invalid_arguments", $"'{n}' is required.");
     private static string? Opt(JsonElement a, string n) => a.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    private static bool Flag(JsonElement a, string n) => a.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.True;
     private static int? Int(JsonElement a, string n) => a.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : null;
     private static List<string> StrList(JsonElement a, string n) => a.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList() : [];
 
@@ -92,6 +94,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
     {
         var o = new JsonObject { ["task_id"] = t.Id, ["title"] = t.Title, ["agent_id"] = t.AgentId, ["state"] = t.State.ToString(), ["intent"] = t.Intent.ToString().ToLowerInvariant(), ["attempts"] = t.CountedAttempts };
         if (agentName != null) o["agent"] = agentName;
+        if (t.Exclusive) o["exclusive"] = true;
         if (t.DependsOn.Count > 0) o["depends_on"] = new JsonArray(t.DependsOn.Select(d => (JsonNode)d).ToArray());
         if (t.StateReason != null) o["state_reason"] = t.StateReason;
         if (t.StartedAt is { } s) o["elapsed_seconds"] = (int)((t.FinishedAt ?? clock.UtcNow) - s).TotalSeconds;
@@ -118,7 +121,7 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
         {
             Id = id, WorkflowId = c.Workflow.Id, ProjectId = c.Project.Id, AgentId = agent.Id, Title = title, Instructions = instructions, WorkingDirectory = dir,
             Priority = Int(a, "priority") ?? 0, Intent = intent, FileScope = StrList(a, "file_scope"), CompletionCriteria = Opt(a, "completion_criteria") ?? "",
-            IdempotencyKey = Opt(a, "idempotency_key"), Fingerprint = fp, DependsOn = dependsOn, CreatedAt = now, UpdatedAt = now,
+            IdempotencyKey = Opt(a, "idempotency_key"), Fingerprint = fp, DependsOn = dependsOn, Exclusive = Flag(a, "exclusive"), CreatedAt = now, UpdatedAt = now,
         };
     }
 
@@ -133,6 +136,9 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
             {
                 ["agent_id"] = a.Id, ["name"] = a.Name, ["role"] = a.RoleType.ToString(), ["provider"] = a.ProviderId, ["model"] = a.Model.Length > 0 ? a.Model : "(provider default)",
                 ["can_write"] = a.Permissions.Write != PermissionLevel.Deny, ["can_run_commands"] = a.Permissions.Commands != PermissionLevel.Deny,
+                ["can_commit"] = PermissionPolicy.Min(a.Permissions.GitCommit, a.Permissions.Commands) != PermissionLevel.Deny,
+                ["can_push"] = PermissionPolicy.Min(a.Permissions.GitPush, a.Permissions.Commands) != PermissionLevel.Deny,
+                ["priority"] = a.Priority.ToString().ToLowerInvariant(), ["execution"] = a.Background ? "background" : "foreground",
                 ["responsibility"] = Prompts.Clip(a.Prompt.Split('\n').FirstOrDefault(l => l.Trim().Length > 0)?.Trim() ?? "", 400),
                 ["running_tasks"] = tasks.Count(t => t.AgentId == a.Id && TaskStateMachine.IsActive(t.State)),
                 ["queued_tasks"] = tasks.Count(t => t.AgentId == a.Id && t.State is TaskState.Queued or TaskState.WaitingForDependency),
@@ -161,9 +167,10 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
         if (!duplicate) { events.RaiseTaskChanged(task); engine.Value.RecordActivity(c.Workflow.Id); }
         if (schedule && task.State == TaskState.Created)
         {
-            // A concurrent identical call may be scheduling the same task right now; that is not an error.
+            // A concurrent identical call may be scheduling the same task right now; that is not an error. It can overtake the call
+            // that created the task, so this holds for the creator as well.
             try { task = await scheduler.ScheduleAsync(task).ConfigureAwait(false); }
-            catch (IllegalTransitionException) when (duplicate) { task = await store.GetTaskAsync(task.Id).ConfigureAwait(false) ?? task; }
+            catch (IllegalTransitionException) { task = await store.GetTaskAsync(task.Id).ConfigureAwait(false) ?? task; }
         }
         var o = Brief(task);
         o["duplicate"] = duplicate;
@@ -419,6 +426,14 @@ public sealed class OrchestratorToolHandler(ITaskStore store, IAgentStore agents
             blockers.Add(new JsonObject { ["kind"] = "undelivered_result", ["task_id"] = d.TaskId });
         foreach (var i in (await store.ListUserInputsAsync(c.Workflow.Id).ConfigureAwait(false)).Where(i => i.State == UserInputState.Pending))
             blockers.Add(new JsonObject { ["kind"] = "pending_user_input", ["request_id"] = i.Id });
+        if (options.RequireIndependentReview)
+        {
+            // A review covers every write that had finished when it started. It counts when it completed, whatever its verdict: the coordinator has then read it.
+            var reviews = tasks.Where(t => t is { IsReview: true, State: TaskState.Completed, StartedAt: not null }).ToList();
+            foreach (var t in tasks.Where(t => t is { Intent: AccessIntent.Write, State: TaskState.Completed, FinishedAt: not null }))
+                if (!reviews.Any(r => r.AgentId != t.AgentId && r.StartedAt >= t.FinishedAt))
+                    blockers.Add(new JsonObject { ["kind"] = "unreviewed_write_task", ["task_id"] = t.Id, ["title"] = t.Title, ["hint"] = "Call request_review for this task with a different agent, then read the review." });
+        }
         if (blockers.Count > 0)
             return McpToolResult.Error("workflow_not_complete", "The workflow cannot be completed yet. Resolve the listed items first (wait for or cancel tasks, read results).", blockers);
         var wf = c.Workflow with { State = WorkflowState.Completed, CompletionSummary = summary, StopReason = null };
