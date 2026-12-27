@@ -80,6 +80,8 @@ public class RealOpenCodeTests
         Assert.Equal("hello", Completed(f, ev).FinalText);
         Assert.Equal(PermissionCategory.Commands, Assert.Single(ev.OfType<ApprovalRequested>()).Category);
         Assert.True(File.Exists(Path.Combine(f.Work, "ran.txt")), f.Describe(ev));
+        // The request for the session title went to the fake as well, not to another model OpenCode knows.
+        Assert.Contains(f.Received(), m => (string?)m["params"]?["update"]?["title"] == "A title");
     }
 
     [Fact]
