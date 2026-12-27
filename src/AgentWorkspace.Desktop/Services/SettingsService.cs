@@ -141,6 +141,15 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
             ? "Enter the URL without user name, password, query (?) or fragment (#). The API key has its own field." : null;
     }
 
+    public static bool IsCustomEndpoint(string providerId) => providerId.StartsWith(EndpointIdPrefix, StringComparison.OrdinalIgnoreCase);
+
+    public bool CanStoreKeys => protector.IsSupported;
+    public string ProtectKey(string plain) => protector.Protect(plain);
+
+    /// <summary>A provider outside the registry, to check an endpoint before it is saved. A non-empty <paramref name="newKey"/> is used instead of the stored key.</summary>
+    public IAgentProvider CreateTestProvider(CustomEndpointSettings e, string newKey) =>
+        newKey.Length == 0 ? CreateProvider(e) : new OpenCodeProvider(openCode, redactor, new OpenCodeEndpoint(e.Id, e.Name, e.BaseUrl, newKey, e.Models));
+
     private void Apply(AppSettings s)
     {
         var providersChanged = claude.ExecutablePath != s.ClaudePath || codex.ExecutablePath != s.CodexPath;

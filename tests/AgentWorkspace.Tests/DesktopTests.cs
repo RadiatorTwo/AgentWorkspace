@@ -99,12 +99,15 @@ public class DesktopTests(HeadlessFixture ui)
         }
     }
 
-    private static async Task<Shell> StartAsync(bool show = true, params MockProvider[] extraProviders)
+    private static Task<Shell> StartAsync(bool show = true, params MockProvider[] extraProviders) => StartAsync(show, new FakeProtector(), extraProviders);
+
+    private static async Task<Shell> StartAsync(bool show, ISecretProtector protector, params MockProvider[] extraProviders)
     {
         var claude = new MockProvider("claude"); var codex = new MockProvider("codex");
         var sp = AppHost.Build(TestHost.NewDir("desktop-data"), new AvaloniaUiPump(), s =>
         {
             s.RemoveAll<IAgentProvider>();
+            s.AddSingleton(protector);
             s.AddSingleton<IAgentProvider>(claude); s.AddSingleton<IAgentProvider>(codex);
             foreach (var extra in extraProviders) s.AddSingleton<IAgentProvider>(extra);
         });
@@ -533,7 +536,7 @@ public class DesktopTests(HeadlessFixture ui)
         window.GetVisualDescendants().OfType<TabControl>().First().SelectedIndex = 1;
         Dispatcher.UIThread.RunJobs();
         var texts = window.GetVisualDescendants().OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text).ToList();
-        Assert.Contains("Used for worker tasks when a provider is at its usage limit.", texts);
+        Assert.Contains("Used for worker tasks when a provider is at its usage limit or unreachable.", texts);
         Assert.Contains("Fallbacks currently apply to worker tasks only.", texts);
         Assert.Equal(2, window.GetVisualDescendants().OfType<Button>().Count(x => x.Content as string == "✕"));
         Assert.Equal([a, b], agent.ToDefinition().Fallbacks);
@@ -730,6 +733,245 @@ public class DesktopTests(HeadlessFixture ui)
         var row = agent.Fallbacks[0];
         row.ProviderId = "codex";
         Assert.Equal(new AgentFallback("codex", "mock-default", "max"), row.ToFallback());
+    });
+
+    // ---------------------------------------------------------------- custom endpoints
+
+    private sealed class FakeProtector(bool supported = true) : ISecretProtector
+    {
+        public bool IsSupported => supported;
+        public string Protect(string plain) => "enc:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(plain));
+        public string? Unprotect(string stored) => System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(stored[4..]));
+    }
+
+    /// <summary>The OpenCode path names no executable, so that no test starts a real OpenCode.</summary>
+    private static async Task<SettingsViewModel> OpenSettingsAsync(Shell shell)
+    {
+        var settings = new SettingsViewModel(shell.S, shell.Vm);
+        await settings.LoadAsync();
+        await HeadlessFixture.Until(() => settings.Agents.Count > 0 && !settings.IsLoadingProviders, what: "settings load");
+        settings.OpenCodePath = "no-such-opencode";
+        return settings;
+    }
+
+    private static CustomEndpointRow AddEndpoint(SettingsViewModel settings, string name = "Magnitude", string url = "http://127.0.0.1:1/v1", string key = "sekret-123")
+    {
+        settings.AddEndpointCommand.Execute(null);
+        var row = settings.Endpoints[^1];
+        row.Name = name; row.BaseUrl = url; row.NewApiKey = key;
+        return row;
+    }
+
+    [Fact]
+    public Task Endpoint_added_in_settings_becomes_a_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        var row = AddEndpoint(settings);
+        row.ModelsText = "model-a, model-b\nmodel-c";
+        Assert.Equal("will be replaced on save", row.KeyState);
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+
+        var stored = Assert.Single(shell.S.Settings.Current.CustomEndpoints);
+        Assert.Equal("custom_magnitude", stored.Id);
+        Assert.Equal(["model-a", "model-b", "model-c"], stored.Models);
+        Assert.NotEmpty(stored.ProtectedApiKey); Assert.NotEqual("sekret-123", stored.ProtectedApiKey);
+        Assert.Equal("no-such-opencode", shell.S.Settings.Current.OpenCodePath);
+        Assert.Contains("custom_magnitude", settings.ProviderIds);
+        var card = Assert.Single(settings.Providers, p => p.Name == "Magnitude");
+        await HeadlessFixture.Until(() => card.Status.Contains("no-such-opencode"), what: "status of the new provider");
+        Assert.True(row.HasStoredKey); Assert.Equal("", row.NewApiKey); Assert.Equal("stored", row.KeyState); Assert.Equal("custom_magnitude", row.Id);
+        // the main window follows the registry
+        await HeadlessFixture.Until(() => shell.Vm.ProviderStatus.Contains("Magnitude"), what: "provider status in the main window");
+    });
+
+    [Fact]
+    public Task Saving_without_a_new_key_keeps_the_stored_one() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using (var first = await OpenSettingsAsync(shell)) { AddEndpoint(first); await first.SaveSettingsCommand.ExecuteAsync(null); }
+        var before = shell.S.Settings.Current.CustomEndpoints[0];
+
+        using var settings = await OpenSettingsAsync(shell);
+        var row = Assert.Single(settings.Endpoints);
+        Assert.Equal(("Magnitude", "http://127.0.0.1:1/v1", "", true), (row.Name, row.BaseUrl, row.NewApiKey, row.HasStoredKey));
+        row.Name = "Renamed";
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        var after = Assert.Single(shell.S.Settings.Current.CustomEndpoints);
+        Assert.Equal(("custom_magnitude", "Renamed", before.ProtectedApiKey), (after.Id, after.Name, after.ProtectedApiKey));
+        Assert.Single(settings.Providers, p => p.Name == "Renamed");
+        Assert.DoesNotContain(settings.Providers, p => p.Name == "Magnitude");
+
+        row.NewApiKey = "another-key";
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Assert.NotEqual(before.ProtectedApiKey, shell.S.Settings.Current.CustomEndpoints[0].ProtectedApiKey);
+    });
+
+    [Fact]
+    public Task Invalid_url_blocks_saving_and_marks_the_row() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        var row = AddEndpoint(settings, url: "127.0.0.1:1/v1");
+        await Refused(SettingsService.BaseUrlProblem("127.0.0.1:1/v1")!);
+        row.BaseUrl = "http://127.0.0.1:1/v1"; row.Name = " ";
+        await Refused("A name is required.");
+        row.Name = "Magnitude"; row.NewApiKey = "short";
+        await Refused("API key too short (minimum 8 characters).");
+        row.NewApiKey = "";
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Assert.Equal("", row.Problem);
+        Assert.Equal("", Assert.Single(shell.S.Settings.Current.CustomEndpoints).ProtectedApiKey);
+        Assert.Equal("not set", row.KeyState);
+
+        async Task Refused(string problem)
+        {
+            settings.Message = "";
+            await settings.SaveSettingsCommand.ExecuteAsync(null);
+            Assert.Equal(problem, row.Problem);
+            Assert.Contains(problem, settings.Message);
+            Assert.Empty(shell.S.Settings.Current.CustomEndpoints);
+            Assert.Equal("opencode", shell.S.Settings.Current.OpenCodePath);
+        }
+    });
+
+    [Fact]
+    public Task Key_is_refused_where_it_cannot_be_encrypted() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false, new FakeProtector(supported: false));
+        using var settings = await OpenSettingsAsync(shell);
+        AddEndpoint(settings);
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Assert.Equal("API keys can only be stored on Windows.", settings.Message);
+        Assert.Empty(shell.S.Settings.Current.CustomEndpoints);
+    });
+
+    [Fact]
+    public Task Removing_a_used_endpoint_names_the_agents_first() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        AddEndpoint(settings); AddEndpoint(settings, "Unused");
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_1", Name = "Primary user", ProviderId = "custom_magnitude" });
+        await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_2", Name = "Fallback user", ProviderId = "claude", Fallbacks = [new("custom_magnitude")] });
+
+        await settings.RemoveEndpointCommand.ExecuteAsync(settings.Endpoints[1]);
+        var row = Assert.Single(settings.Endpoints);
+        await settings.RemoveEndpointCommand.ExecuteAsync(row);
+        Assert.Single(settings.Endpoints);
+        Assert.StartsWith("Still used by: ", settings.Message);
+        Assert.Contains("Primary user", settings.Message); Assert.Contains("Fallback user", settings.Message);
+        Assert.EndsWith(". They will have no provider until you change them.", settings.Message);
+        await settings.RemoveEndpointCommand.ExecuteAsync(row);
+        Assert.Empty(settings.Endpoints);
+
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Assert.Empty(shell.S.Settings.Current.CustomEndpoints);
+        Assert.Equal(["claude", "codex"], settings.ProviderIds);
+    });
+
+    [Fact]
+    public Task Testing_an_endpoint_saves_nothing_and_leaves_no_key_behind() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        var row = AddEndpoint(settings);
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        var saved = shell.S.Settings.Current;
+
+        row.BaseUrl = "http://127.0.0.1:2/v1";
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+        Assert.Contains("no-such-opencode", row.TestResult);
+        Assert.Same(saved, shell.S.Settings.Current);
+        Assert.Equal("http://127.0.0.1:1/v1", saved.CustomEndpoints[0].BaseUrl);
+        Assert.All(typeof(CustomEndpointRow).GetProperties(), p => Assert.DoesNotContain("sekret-123", p.GetValue(row)?.ToString() ?? ""));
+        Assert.Equal(3, settings.Providers.Count);
+
+        row.BaseUrl = "nonsense";
+        Assert.Equal("", row.TestResult);                                  // a result never describes other input
+        await settings.TestEndpointCommand.ExecuteAsync(row);
+        Assert.Equal(SettingsService.BaseUrlProblem("nonsense"), row.TestResult);
+    });
+
+    [Fact]
+    public Task Endpoint_editor_renders_and_a_registry_change_keeps_the_selected_provider() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        var (settings, agent) = await OpenAgentEditorAsync(shell, new AgentFallback("codex"));
+        settings.OpenCodePath = "no-such-opencode";
+        var row = AddEndpoint(settings);
+        var window = new SettingsWindow { DataContext = settings };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var keyBox = Assert.Single(window.GetVisualDescendants().OfType<TextBox>(), b => b.Text == "sekret-123");
+        Assert.NotEqual(default, keyBox.PasswordChar);
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(string.IsNullOrEmpty(keyBox.Text));
+        HeadlessFixture.Shot(window, "settings-endpoints");
+
+        window.GetVisualDescendants().OfType<TabControl>().First().SelectedIndex = 1;
+        Dispatcher.UIThread.RunJobs();
+        agent.ProviderId = "custom_magnitude"; agent.Fallbacks[0].ProviderId = "custom_magnitude";
+        agent.IsDirty = false;
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, Selected("custom_magnitude"));
+
+        // renaming replaces the provider; the agent stays on it
+        row.Name = "Renamed";
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, Selected("custom_magnitude"));
+
+        // a disabled endpoint is unknown, but the agent's choice is kept and shown again once it is back
+        row.Enabled = false;
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => agent.Validation.Contains("Unknown provider 'custom_magnitude'."), what: "validation");
+        Assert.Equal(("custom_magnitude", "custom_magnitude"), (agent.ProviderId, agent.Fallbacks[0].ProviderId));
+        row.Enabled = true;
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => Selected("custom_magnitude") == 2, what: "selection");
+        Assert.DoesNotContain("Unknown provider", agent.Validation);
+        Assert.False(agent.IsDirty);
+        window.Close();
+
+        settings.Dispose();
+        shell.Sp.GetRequiredService<ProviderRegistry>().SetDynamic([]);
+        await Task.Delay(100);
+        Assert.Contains("custom_magnitude", settings.ProviderIds);
+
+        int Selected(string id) => window.GetVisualDescendants().OfType<ComboBox>().Count(c => c.IsEffectivelyVisible && c.SelectedItem as string == id);
+    });
+
+    [Fact]
+    public Task Provider_warnings_fit_custom_endpoints_and_an_unused_opencode() => ui.Run(async () =>
+    {
+        MockProvider endpoint = new("custom_box") { Status = new(true, "x", null, false, null, "No models from http://box/v1.") };
+        MockProvider openCode = new("opencode") { Status = new(false, null, null, null, null, "Executable not found: opencode") };
+        await using var shell = await StartAsync(show: false, endpoint, openCode);
+        await HeadlessFixture.Until(() => shell.Vm.ProviderStatus.Contains("Mock opencode: not found"), what: "provider check");
+        await HeadlessFixture.Until(() => Notes("custom_box").Count > 0, what: "endpoint warning");
+        Assert.Equal("No models from http://box/v1.", Assert.Single(Notes("custom_box")).Detail);
+        Assert.Empty(Notes("opencode"));
+
+        shell.Codex.Status = new(true, "x", "1", false, null, "No login.");
+        await shell.S.Agents.UpsertAgentAsync(new AgentDefinition { Id = "agent_oc", Name = "Uses it", ProviderId = "claude", Fallbacks = [new("opencode")] });
+        await shell.Vm.RefreshProvidersAsync();
+        await HeadlessFixture.Until(() => Notes("opencode").Count == 1 && Notes("codex").Count == 1, what: "warnings");
+        Assert.Contains("Log in with the provider's own CLI", Notes("codex")[0].Detail);
+
+        List<NotificationItem> Notes(string source) => shell.S.Notifications.Center.Where(n => n.Source == source).ToList();
+    });
+
+    [Fact]
+    public Task A_missing_opencode_is_reported_once_an_endpoint_is_configured() => ui.Run(async () =>
+    {
+        await using var shell = await StartAsync(show: false);
+        using var settings = await OpenSettingsAsync(shell);
+        AddEndpoint(settings);
+        await settings.SaveSettingsCommand.ExecuteAsync(null);
+        await HeadlessFixture.Until(() => shell.S.Notifications.Center.Any(n => n.Source == "custom_magnitude" && n.Title == "Magnitude is not available"), what: "warning");
     });
 }
 

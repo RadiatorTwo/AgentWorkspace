@@ -29,7 +29,7 @@ public sealed record AgentDefinition
     public int MaxConcurrency { get; init; } = 1;
     public string? ProjectId { get; init; }
     public string? TemplateId { get; init; }
-    /// <summary>Tried in this order when the provider above hits a usage limit.</summary>
+    /// <summary>Tried in this order when the provider above is at its usage limit or unreachable.</summary>
     public IReadOnlyList<AgentFallback> Fallbacks { get; init; } = [];
 }
 

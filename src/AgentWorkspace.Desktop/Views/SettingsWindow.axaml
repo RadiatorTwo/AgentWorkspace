@@ -11,8 +11,8 @@
         <ScrollViewer>
           <StackPanel Margin="16" Spacing="10">
             <TextBlock TextWrapping="Wrap" Classes="dim"
-                       Text="Providers are the command-line agents already installed and logged in on this machine. Agent Workspace stores no credentials and never falls back to API keys; log in with the provider's own CLI." />
-            <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
+                       Text="Providers are the command-line agents installed on this machine; they use their own login. Custom endpoints are OpenAI-compatible servers that run through OpenCode; their API keys are stored encrypted for your Windows user." />
+            <Grid ColumnDefinitions="220,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="6">
               <TextBlock Text="Claude Code executable" VerticalAlignment="Center" />
               <TextBox Grid.Column="1" Text="{Binding ClaudePath}" PlaceholderText="claude" />
               <TextBlock Grid.Row="1" Text="Claude setting sources" VerticalAlignment="Center" ToolTip.Tip="Passed as --setting-sources. The default leaves out user-level hooks and plugins so worker runs are reproducible." />
@@ -21,7 +21,40 @@
               <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding CodexPath}" PlaceholderText="codex" />
               <CheckBox Grid.Row="3" Grid.Column="1" IsChecked="{Binding CodexDisableUserMcpServers}"
                         Content="Disable the user's own Codex MCP servers inside managed sessions (recommended: pre-approved MCP tools can bypass the sandbox)" />
+              <TextBlock Grid.Row="4" Text="OpenCode executable" VerticalAlignment="Center" />
+              <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding OpenCodePath}" PlaceholderText="opencode" />
             </Grid>
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Text="Custom endpoints (run through OpenCode)" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+              <Button Grid.Column="1" Content="+ Add" Command="{Binding AddEndpointCommand}" />
+            </Grid>
+            <ItemsControl ItemsSource="{Binding Endpoints}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:CustomEndpointRow">
+                  <Border Classes="card" Margin="0,0,0,10">
+                    <StackPanel Spacing="6">
+                      <Grid ColumnDefinitions="205,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
+                        <TextBlock Text="Name" VerticalAlignment="Center" />
+                        <TextBox Grid.Column="1" Text="{Binding Name}" />
+                        <TextBlock Grid.Row="1" Text="Base URL" VerticalAlignment="Center" />
+                        <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding BaseUrl}" PlaceholderText="http://host:port/v1" />
+                        <TextBlock Grid.Row="2" Text="{Binding KeyState, StringFormat='API key: {0}'}" VerticalAlignment="Center" />
+                        <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding NewApiKey}" PasswordChar="•" PlaceholderText="Enter a new key; empty keeps the current state" />
+                        <TextBlock Grid.Row="3" Text="Model IDs" VerticalAlignment="Center" ToolTip.Tip="Only needed when the endpoint does not list its models itself." />
+                        <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding ModelsText}" AcceptsReturn="True" MaxHeight="120" PlaceholderText="Optional, one per line or separated by commas" />
+                      </Grid>
+                      <StackPanel Orientation="Horizontal" Spacing="8">
+                        <CheckBox IsChecked="{Binding Enabled}" Content="Enabled" />
+                        <Button Content="Test" Command="{Binding $parent[ItemsControl].((vm:SettingsViewModel)DataContext).TestEndpointCommand}" CommandParameter="{Binding}" ToolTip.Tip="Checks the entered values without saving them" />
+                        <Button Content="Remove" Command="{Binding $parent[ItemsControl].((vm:SettingsViewModel)DataContext).RemoveEndpointCommand}" CommandParameter="{Binding}" ToolTip.Tip="Takes effect when you save. If agents still use the endpoint, they are named first; click again to remove it." />
+                      </StackPanel>
+                      <SelectableTextBlock Text="{Binding TestResult}" TextWrapping="Wrap" IsVisible="{Binding TestResult, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                      <TextBlock Text="{Binding Problem}" Classes="error" TextWrapping="Wrap" IsVisible="{Binding Problem, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
             <StackPanel Orientation="Horizontal" Spacing="8">
               <Button Content="Check providers and reload models" Command="{Binding RefreshProvidersCommand}" />
               <TextBlock Text="Checking…" Classes="dim" VerticalAlignment="Center" IsVisible="{Binding IsLoadingProviders}" />
@@ -123,7 +156,7 @@
                 </StackPanel>
               </Grid>
               <TextBlock Text="FALLBACKS" Classes="section" />
-              <TextBlock Text="Used for worker tasks when a provider is at its usage limit." Classes="dim small" TextWrapping="Wrap" />
+              <TextBlock Text="Used for worker tasks when a provider is at its usage limit or unreachable." Classes="dim small" TextWrapping="Wrap" />
               <TextBlock Text="Fallbacks currently apply to worker tasks only." Classes="dim small" TextWrapping="Wrap" IsVisible="{Binding IsCoordinator}" />
               <ItemsControl ItemsSource="{Binding Fallbacks}">
                 <ItemsControl.ItemTemplate>
@@ -269,7 +302,7 @@
     <Border Grid.Row="1" Classes="panel" BorderThickness="0,1,0,0" Padding="14,8">
       <Grid ColumnDefinitions="*,Auto,Auto">
         <SelectableTextBlock Text="{Binding Message}" TextWrapping="Wrap" VerticalAlignment="Center" MaxHeight="80" />
-        <Button Grid.Column="1" Classes="accent" Content="Save settings" Command="{Binding SaveSettingsCommand}" Margin="10,0,0,0" ToolTip.Tip="Saves provider paths, limits, budgets, theme and notification settings. Agents and teams have their own save buttons." />
+        <Button Grid.Column="1" Classes="accent" Content="Save settings" Command="{Binding SaveSettingsCommand}" Margin="10,0,0,0" ToolTip.Tip="Saves provider paths, custom endpoints, limits, budgets, theme and notification settings. Agents and teams have their own save buttons." />
         <Button Grid.Column="2" Content="Close" Margin="8,0,0,0" Click="OnClose" />
       </Grid>
     </Border>
