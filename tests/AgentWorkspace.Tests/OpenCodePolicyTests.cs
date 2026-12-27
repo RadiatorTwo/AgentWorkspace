@@ -108,6 +108,20 @@ public class OpenCodePolicyTests
     public void Classify_recognises_paths_that_leave_the_session_directory(string path, bool inside) =>
         Assert.Equal(inside ? PermissionCategory.Write : PermissionCategory.ExternalDirectories, Classify(PermissionPolicy.Writer, "edit", "write", path: path).Category);
 
+    [Theory]
+    [InlineData("edit", "write", PermissionLevel.Ask, PermissionCategory.ExternalDirectories, PermissionLevel.Ask)]
+    [InlineData("edit", "edit", PermissionLevel.Ask, PermissionCategory.ExternalDirectories, PermissionLevel.Ask)]
+    [InlineData("edit", "patch", PermissionLevel.Ask, PermissionCategory.ExternalDirectories, PermissionLevel.Ask)]
+    [InlineData("read", "read", PermissionLevel.Ask, PermissionCategory.ExternalDirectories, PermissionLevel.Ask)]
+    [InlineData("edit", "write", PermissionLevel.Deny, PermissionCategory.ExternalDirectories, PermissionLevel.Deny)]
+    [InlineData("search", "grep", PermissionLevel.Ask, PermissionCategory.Read, PermissionLevel.Allow)]
+    [InlineData("search", "glob", PermissionLevel.Ask, PermissionCategory.Read, PermissionLevel.Allow)]
+    public void Classify_file_request_without_a_path_counts_as_outside(string kind, string tool, PermissionLevel external, PermissionCategory c, PermissionLevel l)
+    {
+        var d = OpenCodePolicy.Classify(PermissionPolicy.Writer with { ExternalDirectories = external }, kind, tool, "", [], [@"C:\work"], "orchestrator");
+        Assert.Equal((c, l), (d.Category, d.Level));
+    }
+
     [Fact]
     public void Classify_unrecognised_tool_is_denied_even_when_everything_is_allowed()
     {

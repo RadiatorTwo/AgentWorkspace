@@ -78,7 +78,9 @@ public static class OpenCodePolicy
             _ when kind == "fetch" || toolName == "websearch" => new Decision(PermissionCategory.Network, p.Network, "network access"),
             _ => new Decision(PermissionCategory.Read, p.Read, "session-internal tool"),
         };
-        return paths.All(path => IsInside(sessionDirectories, path))
+        // read, edit, write and patch always target a file: no path means it is unknown, not that it is inside. glob and grep default to the session directory.
+        var pathMissing = paths.Count == 0 && kind is ("read" or "edit");
+        return !pathMissing && paths.All(path => IsInside(sessionDirectories, path))
             ? decision
             : new(PermissionCategory.ExternalDirectories, PermissionPolicy.Min(decision.Level, p.ExternalDirectories), $"{decision.Reason} outside the session directories");
     }
