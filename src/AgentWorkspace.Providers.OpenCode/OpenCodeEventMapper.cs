@@ -8,8 +8,12 @@ public sealed class OpenCodeMapperState
 {
     /// <summary>Text so far of the message that last received a chunk in this turn.</summary>
     public string LastAgentMessage { get; set; } = "";
-    /// <summary>Latest cost OpenCode reported for the session.</summary>
+    /// <summary>Running cost total of the session as reported in this turn; null when no update carried one yet.</summary>
     public decimal? CostUsd { get; set; }
+    /// <summary>Session cost total at the end of the previous turn. Set to null for a resumed session, whose earlier total is unknown.</summary>
+    public decimal? CostBaseline { get; set; } = 0;
+    /// <summary>Cost of this turn alone; null when it cannot be derived from the totals.</summary>
+    internal decimal? TurnCostUsd => CostUsd - CostBaseline is { } cost and >= 0 ? cost : null;
     public bool InterruptRequested { get; set; }
     /// <summary>Summary of a request the host rejected in this turn. OpenCode ends the turn as "cancelled" after a rejection.</summary>
     public string? RejectedSummary { get; set; }
@@ -22,6 +26,7 @@ public sealed class OpenCodeMapperState
     internal void EndTurn()
     {
         LastAgentMessage = ""; InterruptRequested = false; RejectedSummary = null;
+        CostBaseline = CostUsd ?? CostBaseline; CostUsd = null;
         Tools.Clear(); Messages.Clear();
     }
 }
@@ -80,7 +85,7 @@ public static class OpenCodeEventMapper
         foreach (var (id, text) in s.Messages) yield return new MessageCompleted(id, text.ToString());
         var usage = Prop(result, "usage");
         if (usage.ValueKind == JsonValueKind.Object)
-            yield return new UsageReported(Long(usage, "inputTokens"), Long(usage, "outputTokens"), 0, s.CostUsd, usage.GetRawText());
+            yield return new UsageReported(Long(usage, "inputTokens"), Long(usage, "outputTokens"), 0, s.TurnCostUsd, usage.GetRawText());
         var (outcome, error) = Str(result, "stopReason") switch
         {
             "end_turn" => (TurnOutcome.Completed, (string?)null),

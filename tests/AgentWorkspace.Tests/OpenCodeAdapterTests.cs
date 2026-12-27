@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentWorkspace.Core.Providers;
 using AgentWorkspace.Providers.OpenCode;
 using AgentWorkspace.Tests.Support;
@@ -49,6 +50,50 @@ public class OpenCodeAdapterTests
         var next = Stop("end_turn", s);
         Assert.Empty(next.OfType<MessageCompleted>());
         Assert.Equal("", Assert.IsType<TurnCompleted>(next[^1]).FinalText);
+    }
+
+    private static decimal? TurnCost(string? total, OpenCodeMapperState s)
+    {
+        if (total != null) MapUpdates([Cost(total)], s);
+        return Stop("end_turn", s).OfType<UsageReported>().Single().CostUsd;
+    }
+
+    private static string Cost(string total) => $"{{\"params\":{{\"update\":{{\"sessionUpdate\":\"usage_update\",\"cost\":{{\"amount\":{total},\"currency\":\"USD\"}}}}}}}}";
+
+    [Fact]
+    public void Cost_is_the_difference_between_the_session_totals_of_two_turns()
+    {
+        var s = new OpenCodeMapperState();
+        Assert.Equal(0.010m, TurnCost("0.010", s));
+        Assert.Equal(0.015m, TurnCost("0.025", s));
+        // A total below the previous one gives no usable cost.
+        Assert.Null(TurnCost("0.020", s));
+    }
+
+    [Fact]
+    public void Resumed_session_has_no_cost_for_its_first_turn_only()
+    {
+        var s = new OpenCodeMapperState { CostBaseline = null };
+        Assert.Null(TurnCost("0.040", s));
+        Assert.Equal(0.005m, TurnCost("0.045", s));
+    }
+
+    [Fact]
+    public void Turn_without_a_usage_update_has_no_cost_and_keeps_the_baseline()
+    {
+        var s = new OpenCodeMapperState();
+        TurnCost("0.010", s);
+        Assert.Null(TurnCost(null, s));
+        Assert.Equal(0.010m, s.CostBaseline);
+    }
+
+    [Fact]
+    public void Cost_of_a_failed_turn_is_not_added_to_the_next_one()
+    {
+        var s = new OpenCodeMapperState();
+        MapUpdates([Cost("0.010")], s);
+        _ = OpenCodeEventMapper.MapPromptError(new AcpError(-32603, "m", "", 500, null), s, DateTimeOffset.UtcNow).ToList();
+        Assert.Equal(0.015m, TurnCost("0.025", s));
     }
 
     [Fact]
@@ -176,6 +221,15 @@ public class OpenCodeAdapterTests
         await using var rpc = new AcpRpc(t);
         var ex = await Assert.ThrowsAsync<AcpRpcException>(() => rpc.RequestAsync("session/prompt", null, null, TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
         Assert.Equal(new AcpError(code, message, "", null, null), ex.Error);
+    }
+
+    [Fact]
+    public async Task Rpc_notification_is_written_with_params_and_without_an_id()
+    {
+        var t = new FakeTransport();
+        await using var rpc = new AcpRpc(t);
+        await rpc.NotifyAsync("session/cancel", new JsonObject { ["sessionId"] = "ses_test" });
+        Assert.Equal("""{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"ses_test"}}""", Assert.Single(t.Written));
     }
 
     [Fact]
