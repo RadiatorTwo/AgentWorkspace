@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgentWorkspace.Core.Abstractions;
 using AgentWorkspace.Core.Domain;
 using AgentWorkspace.Core.Tasks;
@@ -8,12 +9,28 @@ using AgentWorkspace.Providers.Codex;
 
 namespace AgentWorkspace.Desktop.Services;
 
+/// <summary>A user-defined OpenAI-compatible endpoint. The ID is fixed at creation; renaming changes only the name.</summary>
+public sealed record CustomEndpointSettings
+{
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    /// <summary>OpenAI base URL including <c>/v1</c>.</summary>
+    public required string BaseUrl { get; init; }
+    /// <summary>Output of <see cref="ISecretProtector.Protect"/>, never the plain key. Empty when the endpoint needs no key.</summary>
+    public string ProtectedApiKey { get; init; } = "";
+    /// <summary>Model IDs typed by the user. Empty means discovery only.</summary>
+    public IReadOnlyList<string> Models { get; init; } = [];
+    public bool Enabled { get; init; } = true;
+}
+
 public sealed record AppSettings
 {
     public string ClaudePath { get; init; } = "claude";
     public string ClaudeSettingSources { get; init; } = "project,local";
     public string CodexPath { get; init; } = "codex";
     public bool CodexDisableUserMcpServers { get; init; } = true;
+    public string OpenCodePath { get; init; } = "opencode";
+    public IReadOnlyList<CustomEndpointSettings> CustomEndpoints { get; init; } = [];
     public int GlobalConcurrency { get; init; } = 4;
     public int PerProviderConcurrency { get; init; } = 3;
     public int PerProjectConcurrency { get; init; } = 4;
@@ -35,7 +52,7 @@ public sealed record AppSettings
     public string? LastProjectId { get; init; }
 }
 
-/// <summary>Typed application settings stored in SQLite. No credentials are ever stored: providers use their own CLI login.</summary>
+/// <summary>Typed application settings stored in SQLite. The only credentials stored are the API keys of custom endpoints, encrypted with DPAPI; all other providers use their own CLI login.</summary>
 public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions claude, CodexProviderOptions codex, OrchestrationOptions orchestration, LiveSessionManager live, NotificationService notifications)
 {
     private const string Key = "app.settings";
@@ -66,6 +83,8 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
     {
         ClaudePath = string.IsNullOrWhiteSpace(s.ClaudePath) ? "claude" : s.ClaudePath.Trim(),
         CodexPath = string.IsNullOrWhiteSpace(s.CodexPath) ? "codex" : s.CodexPath.Trim(),
+        OpenCodePath = string.IsNullOrWhiteSpace(s.OpenCodePath) ? "opencode" : s.OpenCodePath.Trim(),
+        CustomEndpoints = SanitizeEndpoints(s.CustomEndpoints ?? []),
         ClaudeSettingSources = (s.ClaudeSettingSources ?? "").Trim(),
         GlobalConcurrency = Math.Clamp(s.GlobalConcurrency, 1, 32),
         PerProviderConcurrency = Math.Clamp(s.PerProviderConcurrency, 1, 32),
@@ -82,6 +101,32 @@ public sealed class SettingsService(ISettingsStore store, ClaudeProviderOptions 
             TaskIdleTimeoutMinutes = Math.Clamp((s.Budget ?? new()).TaskIdleTimeoutMinutes, 1, 24 * 60),
         },
     };
+
+    /// <summary>Drops unusable entries first, so that they cannot shadow a valid entry with the same ID.</summary>
+    private static List<CustomEndpointSettings> SanitizeEndpoints(IReadOnlyList<CustomEndpointSettings> endpoints) => endpoints
+        .Where(e => !string.IsNullOrWhiteSpace(e.Id) && !string.IsNullOrWhiteSpace(e.Name) && BaseUrlProblem(e.BaseUrl) == null)
+        .Select(e => e with
+        {
+            Id = e.Id.Trim(), Name = e.Name.Trim(), BaseUrl = e.BaseUrl.Trim().TrimEnd('/'), ProtectedApiKey = e.ProtectedApiKey ?? "",
+            Models = (e.Models ?? []).Where(m => !string.IsNullOrWhiteSpace(m)).Select(m => m.Trim()).Distinct(StringComparer.Ordinal).ToList(),
+        })
+        .DistinctBy(e => e.Id, StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>Provider ID for a new custom endpoint; unique among <paramref name="taken"/>, ignoring case.</summary>
+    public static string EndpointId(string name, IEnumerable<string> taken)
+    {
+        var used = taken.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var slug = Regex.Replace(name.ToLowerInvariant(), "[^a-z0-9]+", "_").Trim('_');
+        var id = "custom_" + (slug.Length == 0 ? "endpoint" : slug);
+        var candidate = id;
+        for (var n = 2; used.Contains(candidate); n++) candidate = $"{id}_{n}";
+        return candidate;
+    }
+
+    /// <summary>Null when the URL can be used, otherwise the message for the editor.</summary>
+    public static string? BaseUrlProblem(string url)
+        => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            ? null : "Enter a full URL that starts with http:// or https://, for example http://localhost:8080/v1.";
 
     private void Apply(AppSettings s)
     {
