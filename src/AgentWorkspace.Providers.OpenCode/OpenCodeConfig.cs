@@ -4,7 +4,12 @@ using AgentWorkspace.Core.Permissions;
 namespace AgentWorkspace.Providers.OpenCode;
 
 /// <summary>An OpenAI-compatible endpoint with its decrypted key. The key only ever goes into the child process environment.</summary>
-public sealed record OpenCodeEndpoint(string Id, string Name, string BaseUrl, string ApiKey, IReadOnlyList<string> Models);
+public sealed record OpenCodeEndpoint(string Id, string Name, string BaseUrl, string ApiKey, IReadOnlyList<string> Models)
+{
+    /// <summary>Whether a value of OpenCode's <c>model</c> option (<c>provider/model</c>) belongs to this endpoint.</summary>
+    internal bool Owns(string modelValue) => modelValue.StartsWith(Id + "/", StringComparison.Ordinal);
+    internal string NoModels => $"No models from {BaseUrl}. Check the URL and the API key.";
+}
 
 /// <summary>Generates the per-session config file named in OPENCODE_CONFIG. It holds no secret.</summary>
 public static class OpenCodeConfig

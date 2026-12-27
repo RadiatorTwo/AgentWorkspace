@@ -13,7 +13,7 @@ namespace AgentWorkspace.Providers.OpenCode;
 /// <summary>One <c>opencode acp</c> process hosting one session. Turns are strictly sequential.</summary>
 public sealed class OpenCodeSession : IAgentSession
 {
-    private sealed record Pending(OpenCodePolicy.Decision Decision, string Tool, string Summary, bool OffersAlways);
+    private sealed record Pending(OpenCodePolicy.Decision Decision, string Tool, string Summary);
 
     /// <summary>The generated config asks for permission only on this agent.</summary>
     private const string Agent = "build";
@@ -53,9 +53,10 @@ public sealed class OpenCodeSession : IAgentSession
     /// <summary>The orchestrator MCP server this session gets; null when it has none or may not delegate.</summary>
     internal static McpServerRef? Orchestrator(SessionOptions o) => o.Permissions.Delegation == PermissionLevel.Deny ? null : o.OrchestratorMcp;
 
-    /// <param name="modelValue">Value of OpenCode's <c>model</c> option (<c>provider/model</c>); empty keeps OpenCode's choice.</param>
+    /// <param name="modelValue">Value of OpenCode's <c>model</c> option (<c>provider/model</c>); empty takes the endpoint's first model, or keeps OpenCode's choice without an endpoint.</param>
     /// <param name="configPath">The config file the process was started with. The session deletes it when it is disposed.</param>
-    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, ISecretRedactor redactor, CancellationToken ct)
+    /// <param name="endpoint">The custom endpoint whose models are the only ones this session may use; null for the built-in provider.</param>
+    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, OpenCodeEndpoint? endpoint, ISecretRedactor redactor, CancellationToken ct)
     {
         var session = new OpenCodeSession(rpc, o, configPath, redactor);
         await InitializeAsync(rpc, redactor, ct).ConfigureAwait(false);
@@ -94,11 +95,15 @@ public sealed class OpenCodeSession : IAgentSession
         if (CurrentAgent() != Agent && OptionValues(ConfigOption(options, "mode")).Any(v => v.Value == Agent)) await SetAsync("mode", Agent).ConfigureAwait(false);
         if (CurrentAgent() != Agent)
             throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, $"OpenCode does not run the session as its '{Agent}' agent, the only one that asks for permission. The session was not started.");
+        if (modelValue.Length == 0 && endpoint != null)
+            modelValue = OptionValues(ConfigOption(options, "model")).Select(v => v.Value).FirstOrDefault(endpoint.Owns) ?? throw new ProviderException(ProviderErrorKind.ModelUnavailable, endpoint.NoModels);
         if (modelValue.Length > 0)
         {
             if (!OptionValues(ConfigOption(options, "model")).Any(v => v.Value == modelValue))
                 throw new ProviderException(ProviderErrorKind.ModelUnavailable, $"OpenCode does not offer the model '{modelValue}'.");
             await SetAsync("model", modelValue).ConfigureAwait(false);
+            if (endpoint != null && OpenCodeEventMapper.Str(ConfigOption(options, "model"), "currentValue") is var current && !endpoint.Owns(current))
+                throw new ProviderException(ProviderErrorKind.ModelUnavailable, $"OpenCode did not switch to '{modelValue}'; it reports '{current}'. The session was not started.");
         }
         if (o.Effort.Length > 0 && ConfigOption(options, "effort").ValueKind == JsonValueKind.Object) await SetAsync("effort", o.Effort).ConfigureAwait(false);
         return session;
@@ -204,7 +209,7 @@ public sealed class OpenCodeSession : IAgentSession
             else if (_turn == null || _state.InterruptRequested) answer = null; // Nobody is left to answer it.
             else
             {
-                _pending[idRaw] = new Pending(d, tool, summary, OpenCodeEventMapper.Items(p, "options").Any(o => OpenCodeEventMapper.Str(o, "optionId") == "always"));
+                _pending[idRaw] = new Pending(d, tool, summary);
                 Emit(new ApprovalRequested(idRaw, d.Category, tool, summary, Clip(p.GetRawText(), 4000)));
                 return;
             }
@@ -258,7 +263,7 @@ public sealed class OpenCodeSession : IAgentSession
         }
         var delivered = await AnswerAsync(providerRequestId, decision switch
         {
-            ApprovalDecision.AllowAlways when pending.OffersAlways => "always",
+            // Never "always": how far OpenCode's own rule reaches is unknown, and it could keep later requests from the host. The grant above does the remembering.
             ApprovalDecision.Allow or ApprovalDecision.AllowAlways => "once",
             ApprovalDecision.Cancelled => null,
             _ => "reject",

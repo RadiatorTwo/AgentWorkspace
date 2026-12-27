@@ -267,6 +267,8 @@ public class OpenCodeAdapterTests
         public Action<string, JsonNode, FakeOpenCode>? OnAnswer { get; set; }
         public Action<FakeOpenCode>? OnCancel { get; set; }
         public string? FailNewSession { get; init; }
+        /// <summary>Answers a model change without applying it.</summary>
+        public bool IgnoreModel { get; init; }
         public string PromptId { get; private set; } = "";
 
         public FakeOpenCode() => Transport.OnWrite = (line, _) =>
@@ -284,7 +286,7 @@ public class OpenCodeAdapterTests
                 case "session/delete": Error(id!, """{"code":-32601,"message":"not supported"}"""); break;
                 case "session/set_config_option":
                     var value = m["params"]!["value"]!.GetValue<string>();
-                    switch (m["params"]!["configId"]!.GetValue<string>()) { case "mode": Mode = value; break; case "model": Model = value; break; case "effort": Effort = value; break; }
+                    switch (m["params"]!["configId"]!.GetValue<string>()) { case "mode": Mode = value; break; case "model": if (!IgnoreModel) Model = value; break; case "effort": Effort = value; break; }
                     Result(id!, Options());
                     break;
                 case "session/prompt": PromptId = id!; OnPrompt(id!, this); break;
@@ -446,6 +448,25 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
+    public async Task Custom_endpoint_never_runs_on_a_model_of_another_provider()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // OpenCode's current model and the first ones in its list belong to other providers.
+        var server = new FakeOpenCode { Models = ["ollama/gemma4:26b", "opencode/big-pickle", "custom_m/org/model", "custom_m/fake-coder"] };
+        await using (await Provider(server, Endpoint).StartSessionAsync(Opts(), ct)) Assert.Equal(["model=custom_m/org/model"], server.SetOptions());
+
+        var none = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { Models = ["ollama/gemma4:26b", "custom_m2/x"] }, Endpoint).StartSessionAsync(Opts(), ct));
+        Assert.Equal((ProviderErrorKind.ModelUnavailable, "No models from http://localhost:1/v1. Check the URL and the API key."), (none.Kind, none.Message));
+
+        var ignored = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { IgnoreModel = true }, Endpoint).StartSessionAsync(Opts() with { Model = "fake-coder" }, ct));
+        Assert.Equal(ProviderErrorKind.ModelUnavailable, ignored.Kind);
+
+        // The built-in provider keeps the model OpenCode has chosen.
+        var builtIn = new FakeOpenCode();
+        await using (await Provider(builtIn).StartSessionAsync(Opts(), ct)) Assert.Empty(builtIn.SetOptions());
+    }
+
+    [Fact]
     public async Task Start_switches_to_the_build_agent_or_fails()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -536,7 +557,8 @@ public class OpenCodeAdapterTests
             var ev = await RunAsync(s, async e => { if (e is ApprovalRequested a) Assert.True(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.AllowAlways)); });
             var asked = Assert.Single(ev.OfType<ApprovalRequested>());
             Assert.Equal((PermissionCategory.Commands, "shell", "git status"), (asked.Category, asked.ToolName, asked.Summary));
-            Assert.Equal(["always", "once"], server.Answers());
+            Assert.Equal(["once", "once"], server.Answers());
+            lock (server.Transport.Written) Assert.DoesNotContain(server.Transport.Written, l => l.Contains("\"optionId\":\"always\""));
             Assert.Equal(ApprovalDecision.Allow, Assert.Single(ev.OfType<ApprovalAutoResolved>()).Decision);
             Assert.False(await s.RespondToApprovalAsync(asked.ProviderRequestId, ApprovalDecision.Allow));
         }
@@ -566,14 +588,13 @@ public class OpenCodeAdapterTests
     }
 
     [Fact]
-    public async Task Always_answer_without_that_option_allows_once_and_is_remembered()
+    public async Task Always_answer_covers_requests_that_already_wait_and_later_ones()
     {
-        static string WithoutAlways(int id) => Request(id, p => p["options"]!.AsArray().RemoveAt(1));
         var server = new FakeOpenCode
         {
             // Two requests wait at the same time and a third one follows.
-            OnPrompt = (_, o) => { o.Transport.Out(WithoutAlways(0)); o.Transport.Out(WithoutAlways(1)); },
-            OnAnswer = (id, _, o) => { if (id == "1") o.Transport.Out(WithoutAlways(2)); if (id == "2") o.Result(o.PromptId, """{"stopReason":"end_turn"}"""); },
+            OnPrompt = (_, o) => { o.Transport.Out(Request(0)); o.Transport.Out(Request(1)); },
+            OnAnswer = (id, _, o) => { if (id == "1") o.Transport.Out(Request(2)); if (id == "2") o.Result(o.PromptId, """{"stopReason":"end_turn"}"""); },
         };
         await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
         var ev = await RunAsync(s, async e => { if (e is ApprovalRequested { ProviderRequestId: "1" }) Assert.True(await s.RespondToApprovalAsync("0", ApprovalDecision.AllowAlways)); });

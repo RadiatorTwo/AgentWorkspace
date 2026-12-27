@@ -76,7 +76,7 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
             if (vc != 0) return new ProviderStatus(true, exe.DisplayPath, null, null, null, "opencode --version failed: " + ve.Trim());
             var models = await FetchModelsAsync(ct).ConfigureAwait(false);
             return endpoint != null && models.Count == 0
-                ? new ProviderStatus(true, exe.DisplayPath, vo.Trim(), false, "no models", $"No models from {endpoint.BaseUrl}. Check the URL and the API key.")
+                ? new ProviderStatus(true, exe.DisplayPath, vo.Trim(), false, "no models", endpoint.NoModels)
                 : new ProviderStatus(true, exe.DisplayPath, vo.Trim(), true, $"{models.Count} models", null);
         }
         catch (ProviderException ex) { return new ProviderStatus(true, exe.DisplayPath, null, null, null, ex.Message); }
@@ -124,7 +124,7 @@ public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRed
         if (OpenCodeSession.Orchestrator(o) is { } mcp) (redactor as SecretRedactor)?.Register(mcp.BearerToken);
         var model = endpoint == null || o.Model.Length == 0 ? o.Model : $"{endpoint.Id}/{o.Model}";
         var (rpc, configPath) = StartServer(o.WorkingDirectory, o.LocalSessionId, o.Permissions);
-        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, redactor, ct).ConfigureAwait(false); }
+        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, endpoint, redactor, ct).ConfigureAwait(false); }
         catch
         {
             try { await rpc.DisposeAsync().ConfigureAwait(false); }
