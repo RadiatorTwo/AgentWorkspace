@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentWorkspace.Core.Permissions;
 using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Infrastructure;
 using AgentWorkspace.Providers.OpenCode;
 using AgentWorkspace.Tests.Support;
 
@@ -238,5 +240,454 @@ public class OpenCodeAdapterTests
         await using var rpc = new AcpRpc(new FakeTransport());
         var ex = await Assert.ThrowsAsync<ProviderException>(() => rpc.RequestAsync("initialize", null, TimeSpan.FromMilliseconds(50), TestContext.Current.CancellationToken));
         Assert.Equal(ProviderErrorKind.Timeout, ex.Kind);
+    }
+
+    // ---- Session and provider ----
+
+    private const string Key = "sekret-123";
+    private static readonly string Dir = TestHost.NewDir("opencode-fake");
+    private static readonly OpenCodeEndpoint Endpoint = new("custom_m", "M", "http://localhost:1/v1", Key, []);
+    private static readonly string[] AllModels = ["custom_m/fake-coder", "custom_m/org/model", "custom_m/qwen3.5:9b-32k", "ollama/gemma4:26b", "opencode/big-pickle"];
+    private static readonly string PermissionRequest = FakeTransport.Fixture("opencode_permission.jsonl")[0];
+
+    private static SessionOptions Opts(PermissionPolicy? p = null) => new() { LocalSessionId = "local-1", WorkingDirectory = Dir, Permissions = p ?? PermissionPolicy.Writer };
+
+    /// <summary>Scripted <c>opencode acp</c>. It keeps the config options like the real one and answers every prompt through <see cref="OnPrompt"/>.</summary>
+    private sealed class FakeOpenCode
+    {
+        public FakeTransport Transport { get; } = new();
+        public string[] Models { get; init; } = AllModels;
+        public string[] Modes { get; init; } = ["build", "plan"];
+        public string Mode { get; set; } = "build";
+        public string Model { get; set; } = "ollama/gemma4:26b";
+        public string Effort { get; set; } = "default";
+        /// <summary>Gets the raw id of the prompt request. The default ends the turn at once.</summary>
+        public Action<string, FakeOpenCode> OnPrompt { get; set; } = (id, o) => o.Result(id, """{"stopReason":"end_turn"}""");
+        /// <summary>Gets every answer the adapter gives to a request of ours: raw id and result.</summary>
+        public Action<string, JsonNode, FakeOpenCode>? OnAnswer { get; set; }
+        public Action<FakeOpenCode>? OnCancel { get; set; }
+        public string? FailNewSession { get; init; }
+        public string PromptId { get; private set; } = "";
+
+        public FakeOpenCode() => Transport.OnWrite = (line, _) =>
+        {
+            var m = JsonNode.Parse(line)!;
+            var id = m["id"]?.ToJsonString();
+            switch (m["method"]?.GetValue<string>())
+            {
+                case null: if (m["result"] is { } answer) OnAnswer?.Invoke(id!, answer, this); break;
+                case "initialize": Result(id!, """{"protocolVersion":1}"""); break;
+                case "session/new":
+                    if (FailNewSession != null) Error(id!, FailNewSession); else Result(id!, "{\"sessionId\":\"ses_test\"," + Options()[1..]);
+                    break;
+                case "session/resume": Result(id!, Options()); break;
+                case "session/delete": Error(id!, """{"code":-32601,"message":"not supported"}"""); break;
+                case "session/set_config_option":
+                    var value = m["params"]!["value"]!.GetValue<string>();
+                    switch (m["params"]!["configId"]!.GetValue<string>()) { case "mode": Mode = value; break; case "model": Model = value; break; case "effort": Effort = value; break; }
+                    Result(id!, Options());
+                    break;
+                case "session/prompt": PromptId = id!; OnPrompt(id!, this); break;
+                case "session/cancel": OnCancel?.Invoke(this); break;
+            }
+        };
+
+        public void Result(string id, string result) => Transport.Out($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}");
+        public void Error(string id, string error) => Transport.Out($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}");
+
+        private string Options()
+        {
+            static JsonNode Select(string id, string current, IEnumerable<JsonNode?> options) => new JsonObject { ["id"] = id, ["type"] = "select", ["currentValue"] = current, ["options"] = new JsonArray([.. options]) };
+            static JsonNode Value(string v) => new JsonObject { ["value"] = v, ["name"] = "Name of " + v };
+            // One model stands alone and the rest are grouped: both forms occur.
+            return new JsonObject
+            {
+                ["configOptions"] = new JsonArray(
+                    Select("model", Model, [.. Models.Take(1).Select(Value), new JsonObject { ["group"] = "g", ["options"] = new JsonArray([.. Models.Skip(1).Select(Value)]) }]),
+                    Select("effort", Effort, new[] { "low", "high", "default" }.Select(Value)),
+                    Select("mode", Mode, Modes.Select(Value))),
+            }.ToJsonString();
+        }
+
+        public List<JsonNode> Sent(string method)
+        {
+            lock (Transport.Written) return [.. Transport.Written.Select(l => JsonNode.Parse(l)!).Where(m => m["method"]?.GetValue<string>() == method).Select(m => m["params"]!)];
+        }
+
+        /// <summary>Config options set by the adapter, as "id=value".</summary>
+        public List<string> SetOptions() => [.. Sent("session/set_config_option").Select(p => $"{p["configId"]}={p["value"]}")];
+
+        public List<string> Answers()
+        {
+            lock (Transport.Written)
+                return [.. Transport.Written.Select(l => JsonNode.Parse(l)!).Where(m => m["result"] != null).Select(m => m["result"]!["outcome"]!).Select(o => (o["optionId"] ?? o["outcome"])!.GetValue<string>())];
+        }
+    }
+
+    // "dotnet" stands in for the executable: it is on the PATH of every machine that runs these tests, and the transport is fake.
+    private static OpenCodeProvider Provider(FakeOpenCode server, OpenCodeEndpoint? endpoint = null, Func<IReadOnlyCollection<string>>? customIds = null,
+        SecretRedactor? redactor = null, Action<ProcessHostOptions>? onStart = null, string? configDirectory = null) =>
+        new(new OpenCodeProviderOptions { ExecutablePath = "dotnet", ConfigDirectory = configDirectory ?? Dir }, redactor ?? new SecretRedactor(), endpoint, customIds, o => { onStart?.Invoke(o); return server.Transport; });
+
+    private static async Task<List<AgentEvent>> RunAsync(IAgentSession s, Func<AgentEvent, Task>? on = null, string prompt = "hi")
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
+        var list = new List<AgentEvent>();
+        await foreach (var e in s.RunTurnAsync(prompt, cts.Token)) { list.Add(e); if (on != null) await on(e); }
+        return list;
+    }
+
+    private static string Request(int id, Action<JsonNode>? change = null)
+    {
+        var m = JsonNode.Parse(PermissionRequest)!;
+        m["id"] = id;
+        change?.Invoke(m["params"]!);
+        return m.ToJsonString();
+    }
+
+    [Fact]
+    public async Task Custom_provider_lists_only_its_models_without_the_prefix()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var custom = new FakeOpenCode { Model = "custom_m/org/model" };
+        var starts = 0;
+        var provider = Provider(custom, Endpoint, onStart: _ => starts++);
+        Assert.Equal(("custom_m", "M"), (provider.Id, provider.DisplayName));
+        var models = await provider.ListModelsAsync(ct);
+        Assert.Equal(["fake-coder", "org/model", "qwen3.5:9b-32k"], models.Select(m => m.Id));
+        Assert.Equal("org/model", Assert.Single(models, m => m.IsDefault).Id);
+        Assert.Equal("Name of custom_m/fake-coder", models[0].DisplayName);
+        Assert.Equal(["low", "high"], models[0].SupportedEfforts);
+        Assert.Equal("ses_test", Assert.Single(custom.Sent("session/delete"))["sessionId"]!.GetValue<string>());
+        Assert.Empty(custom.Sent("session/prompt"));
+        await provider.ListModelsAsync(ct);
+        Assert.Equal(1, starts);
+
+        var builtIn = Provider(new FakeOpenCode(), customIds: () => ["custom_m"]);
+        Assert.Equal(("opencode", "OpenCode"), (builtIn.Id, builtIn.DisplayName));
+        Assert.Equal(["ollama/gemma4:26b", "opencode/big-pickle"], (await builtIn.ListModelsAsync(ct)).Select(m => m.Id));
+    }
+
+    [Fact]
+    public async Task Status_reports_the_models_or_why_there_are_none()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ok = await Provider(new FakeOpenCode(), Endpoint).GetStatusAsync(ct);
+        Assert.Equal((true, true, "3 models", null), (ok.ExecutableFound, ok.Authenticated, ok.AuthDescription, ok.Error));
+        Assert.NotEmpty(ok.Version!);
+
+        var none = await Provider(new FakeOpenCode { Models = ["ollama/x"] }, Endpoint).GetStatusAsync(ct);
+        Assert.Equal((false, "No models from http://localhost:1/v1. Check the URL and the API key."), (none.Authenticated, none.Error));
+
+        var failed = await Provider(new FakeOpenCode { FailNewSession = $"{{\"code\":-32603,\"message\":\"bad key {Key}\"}}" }, Endpoint).GetStatusAsync(ct);
+        Assert.Contains("bad key", failed.Error);
+        Assert.DoesNotContain(Key, failed.Error);
+
+        var missing = await new OpenCodeProvider(new OpenCodeProviderOptions { ExecutablePath = "no-such-opencode", ConfigDirectory = Dir }, new SecretRedactor()).GetStatusAsync(ct);
+        Assert.False(missing.ExecutableFound);
+    }
+
+    [Fact]
+    public async Task Start_passes_the_key_only_in_the_environment()
+    {
+        var server = new FakeOpenCode();
+        var redactor = new SecretRedactor();
+        var configs = TestHost.NewDir("opencode-configs");
+        ProcessHostOptions? started = null;
+        string? atStart = null;
+        var provider = Provider(server, Endpoint, redactor: redactor, configDirectory: configs, onStart: o => { started = o; atStart = redactor.Redact("x " + Key); });
+        string file;
+        await using (var s = await provider.StartSessionAsync(Opts() with { Model = "fake-coder" }, TestContext.Current.CancellationToken))
+        {
+            await RunAsync(s);
+            Assert.Equal(["acp"], started!.Arguments);
+            Assert.Equal(Dir, started.WorkingDirectory);
+            Assert.Equal(Key, started.Environment["AGENTWORKSPACE_KEY_CUSTOM_M"]);
+            file = started.Environment["OPENCODE_CONFIG"]!;
+            Assert.Equal(Path.Combine(configs, "local-1.json"), file);
+            var config = await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken);
+            Assert.DoesNotContain(Key, config);
+            Assert.Contains("\"ask\"", config);
+            Assert.DoesNotContain(server.Transport.Written, l => l.Contains(Key));
+            Assert.DoesNotContain(Key, atStart);
+            Assert.False(started.Environment.ContainsKey("XDG_CONFIG_HOME"));
+            Assert.False(started.Environment.ContainsKey("OPENCODE_CONFIG_DIR"));
+        }
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task Failed_start_and_model_listing_leave_no_config_file()
+    {
+        var configs = TestHost.NewDir("opencode-configs");
+        await Provider(new FakeOpenCode(), Endpoint, configDirectory: configs).ListModelsAsync(TestContext.Current.CancellationToken);
+        var server = new FakeOpenCode { FailNewSession = """{"code":-32000,"message":"Authentication required"}""" };
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(server, Endpoint, configDirectory: configs).StartSessionAsync(Opts(), TestContext.Current.CancellationToken));
+        Assert.Equal(ProviderErrorKind.AuthenticationRequired, ex.Kind);
+        Assert.True(server.Transport.HasExited);
+        Assert.Empty(Directory.GetFiles(configs));
+    }
+
+    [Fact]
+    public async Task Start_selects_the_prefixed_model_and_rejects_an_unknown_one()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var server = new FakeOpenCode();
+        await using (await Provider(server, Endpoint).StartSessionAsync(Opts() with { Model = "org/model", Effort = "high" }, ct))
+            Assert.Equal(["model=custom_m/org/model", "effort=high"], server.SetOptions());
+
+        var builtIn = new FakeOpenCode();
+        await using (await Provider(builtIn).StartSessionAsync(Opts() with { Model = "opencode/big-pickle" }, ct))
+            Assert.Equal(["model=opencode/big-pickle"], builtIn.SetOptions());
+
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode(), Endpoint).StartSessionAsync(Opts() with { Model = "nope" }, ct));
+        Assert.Equal(ProviderErrorKind.ModelUnavailable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task Start_switches_to_the_build_agent_or_fails()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var server = new FakeOpenCode { Mode = "plan" };
+        await using (await Provider(server).StartSessionAsync(Opts(), ct)) Assert.Equal(["mode=build"], server.SetOptions());
+
+        var resumed = new FakeOpenCode { Mode = "plan" };
+        await using (await Provider(resumed).StartSessionAsync(Opts() with { ResumeProviderSessionId = "ses_old" }, ct)) Assert.Equal(["mode=build"], resumed.SetOptions());
+
+        var ex = await Assert.ThrowsAsync<ProviderException>(() => Provider(new FakeOpenCode { Mode = "plan", Modes = ["plan", "mine"] }).StartSessionAsync(Opts(), ct));
+        Assert.Equal(ProviderErrorKind.PolicyUnenforceable, ex.Kind);
+    }
+
+    [Fact]
+    public async Task Orchestrator_server_is_attached_only_when_delegation_is_not_denied()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var mcp = new McpServerRef("orchestrator", "http://127.0.0.1:5/mcp", "token-abcdef");
+        var redactor = new SecretRedactor();
+        var server = new FakeOpenCode();
+        await using (await Provider(server, redactor: redactor).StartSessionAsync(Opts(PermissionPolicy.Coordinator) with { OrchestratorMcp = mcp, AdditionalDirectories = [Path.GetTempPath()] }, ct))
+        {
+            var p = Assert.Single(server.Sent("session/new"));
+            Assert.Equal(Dir, p["cwd"]!.GetValue<string>());
+            Assert.Equal(Path.GetTempPath(), Assert.Single(p["additionalDirectories"]!.AsArray())!.GetValue<string>());
+            Assert.Equal("""{"type":"http","name":"orchestrator","url":"http://127.0.0.1:5/mcp","headers":[{"name":"Authorization","value":"Bearer token-abcdef"}]}""", Assert.Single(p["mcpServers"]!.AsArray())!.ToJsonString());
+            Assert.DoesNotContain("token-abcdef", redactor.Redact("x token-abcdef"));
+        }
+        var denied = new FakeOpenCode();
+        await using (await Provider(denied).StartSessionAsync(Opts() with { OrchestratorMcp = mcp }, ct)) Assert.Empty(Assert.Single(denied.Sent("session/new"))["mcpServers"]!.AsArray());
+    }
+
+    [Fact]
+    public async Task Role_prompt_is_sent_once_as_assistant_context()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var server = new FakeOpenCode();
+        await using (var s = await Provider(server).StartSessionAsync(Opts() with { RolePrompt = "be brief" }, ct))
+        {
+            await RunAsync(s, prompt: "one");
+            await RunAsync(s, prompt: "two");
+        }
+        var prompts = server.Sent("session/prompt");
+        Assert.Equal("""[{"type":"text","text":"be brief","annotations":{"audience":["assistant"]}},{"type":"text","text":"one"}]""", prompts[0]["prompt"]!.ToJsonString());
+        Assert.Equal("""[{"type":"text","text":"two"}]""", prompts[1]["prompt"]!.ToJsonString());
+
+        var resumed = new FakeOpenCode();
+        await using var r = await Provider(resumed).StartSessionAsync(Opts() with { RolePrompt = "be brief", ResumeProviderSessionId = "ses_old" }, ct);
+        Assert.Equal("ses_old", r.ProviderSessionId);
+        await RunAsync(r, prompt: "three");
+        Assert.Equal("ses_old", Assert.Single(resumed.Sent("session/resume"))["sessionId"]!.GetValue<string>());
+        Assert.Empty(resumed.Sent("session/new"));
+        var only = Assert.Single(resumed.Sent("session/prompt"));
+        Assert.Equal("ses_old", only["sessionId"]!.GetValue<string>());
+        Assert.Equal("""[{"type":"text","text":"three"}]""", only["prompt"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Turn_reports_updates_before_the_result_and_redacts_the_key()
+    {
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (id, o) =>
+            {
+                o.Transport.Out("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\"," + Chunk("m1", "the key is " + Key)[1..]);
+                o.Transport.Out("""{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c","name":"shell","kind":"execute","status":"completed","rawInput":{"command":"echo KEY"},"content":[{"content":{"type":"text","text":"KEY"}}]}}}""".Replace("KEY", Key));
+                o.Result(id, """{"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1}}""");
+            },
+        };
+        await using var s = await Provider(server, Endpoint).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        Assert.Equal([typeof(TextDelta), typeof(ToolCallStarted), typeof(ToolCallCompleted), typeof(MessageCompleted), typeof(UsageReported), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+        Assert.Equal((TurnOutcome.Completed, "the key is [REDACTED]"), (((TurnCompleted)ev[^1]).Outcome, ((TurnCompleted)ev[^1]).FinalText));
+        Assert.DoesNotContain(ev, e => e.ToString()!.Contains(Key));
+    }
+
+    [Fact]
+    public async Task Permission_request_follows_the_policy()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (_, o) => o.Transport.Out(Request(0)),
+            OnAnswer = (id, _, o) => { if (id == "0") o.Transport.Out(Request(1)); else o.Result(o.PromptId, """{"stopReason":"end_turn"}"""); },
+        };
+        await using (var s = await Provider(server).StartSessionAsync(Opts(), ct))
+        {
+            var ev = await RunAsync(s, async e => { if (e is ApprovalRequested a) Assert.True(await s.RespondToApprovalAsync(a.ProviderRequestId, ApprovalDecision.AllowAlways)); });
+            var asked = Assert.Single(ev.OfType<ApprovalRequested>());
+            Assert.Equal((PermissionCategory.Commands, "shell", "git status"), (asked.Category, asked.ToolName, asked.Summary));
+            Assert.Equal(["always", "once"], server.Answers());
+            Assert.Equal(ApprovalDecision.Allow, Assert.Single(ev.OfType<ApprovalAutoResolved>()).Decision);
+            Assert.False(await s.RespondToApprovalAsync(asked.ProviderRequestId, ApprovalDecision.Allow));
+        }
+
+        var readOnly = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)), OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}""") };
+        await using var r = await Provider(readOnly).StartSessionAsync(Opts(PermissionPolicy.ReadOnly), ct);
+        var denied = await RunAsync(r);
+        Assert.Equal(["reject"], readOnly.Answers());
+        Assert.Empty(denied.OfType<ApprovalRequested>());
+        Assert.Equal(ApprovalDecision.Deny, Assert.Single(denied.OfType<ApprovalAutoResolved>()).Decision);
+        var done = Assert.IsType<TurnCompleted>(denied[^1]);
+        Assert.Equal(TurnOutcome.Failed, done.Outcome);
+        Assert.Contains("git status", done.Error);
+    }
+
+    [Theory]
+    [InlineData(ApprovalDecision.Allow, "once")]
+    [InlineData(ApprovalDecision.Deny, "reject")]
+    [InlineData(ApprovalDecision.Cancelled, "cancelled")]
+    public async Task User_answer_is_passed_on(ApprovalDecision decision, string answer)
+    {
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)), OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}""") };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested a) await s.RespondToApprovalAsync(a.ProviderRequestId, decision); });
+        Assert.Equal([answer], server.Answers());
+        Assert.Equal(decision == ApprovalDecision.Deny, ((TurnCompleted)ev[^1]).Error!.EndsWith("rejected request: git status"));
+    }
+
+    [Fact]
+    public async Task Always_answer_without_that_option_allows_once_and_is_remembered()
+    {
+        static string WithoutAlways(int id) => Request(id, p => p["options"]!.AsArray().RemoveAt(1));
+        var server = new FakeOpenCode
+        {
+            // Two requests wait at the same time and a third one follows.
+            OnPrompt = (_, o) => { o.Transport.Out(WithoutAlways(0)); o.Transport.Out(WithoutAlways(1)); },
+            OnAnswer = (id, _, o) => { if (id == "1") o.Transport.Out(WithoutAlways(2)); if (id == "2") o.Result(o.PromptId, """{"stopReason":"end_turn"}"""); },
+        };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested { ProviderRequestId: "1" }) Assert.True(await s.RespondToApprovalAsync("0", ApprovalDecision.AllowAlways)); });
+        Assert.Equal(["once", "once", "once"], server.Answers());
+        Assert.Equal(["1", "2"], ev.OfType<ApprovalAutoResolved>().Select(a => a.ProviderRequestId));
+    }
+
+    private static JsonNode FileCall(string tool, string kind, string input, params string[] locations) => new JsonObject
+    {
+        ["toolCallId"] = "c", ["name"] = tool, ["title"] = "some title", ["kind"] = kind, ["rawInput"] = JsonNode.Parse(input), ["locations"] = new JsonArray([.. locations.Select(l => (JsonNode)new JsonObject { ["path"] = l })]),
+    };
+
+    [Theory]
+    [InlineData("write", "edit", "{}", "a.txt", "once")]
+    [InlineData("write", "edit", """{"path":"sub/a.txt"}""", null, "once")]
+    [InlineData("write", "edit", "{}", null, "reject")] // no path at all
+    [InlineData("write", "edit", """{"path":"../a.txt"}""", "a.txt", "reject")] // every path counts, not only the location
+    [InlineData("write", "edit", """{"filePath":"../a.txt"}""", "a.txt", "reject")]
+    [InlineData("write", "edit", "{}", "file:///C:/elsewhere/a.txt", "reject")]
+    [InlineData("write", "edit", "{}", "file:", "reject")]
+    [InlineData(null, "edit", "{}", "a.txt", "reject")] // no tool name
+    [InlineData("othermcp_write", "edit", "{}", "a.txt", "reject")]
+    public async Task File_requests_are_judged_by_all_their_paths(string? tool, string kind, string input, string? location, string answer)
+    {
+        var server = new FakeOpenCode
+        {
+            OnPrompt = (_, o) => o.Transport.Out(Request(0, p =>
+            {
+                p["toolCall"] = FileCall(tool ?? "", kind, input, location == null ? [] : [location]);
+                if (tool == null) p["toolCall"]!.AsObject().Remove("name");
+            })),
+            OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}"""),
+        };
+        await using var s = await Provider(server).StartSessionAsync(Opts(PermissionPolicy.Writer with { ExternalDirectories = PermissionLevel.Deny }), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        Assert.Equal([answer], server.Answers());
+        Assert.Equal("some title", Assert.Single(ev.OfType<ApprovalAutoResolved>()).Summary);
+    }
+
+    [Fact]
+    public async Task File_uri_inside_the_session_directory_is_allowed()
+    {
+        var uri = new Uri(Path.Combine(Dir, "with space.txt")).AbsoluteUri;
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0, p => p["toolCall"] = FileCall("write", "edit", "{}", uri))), OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"end_turn"}""") };
+        await using var s = await Provider(server).StartSessionAsync(Opts(PermissionPolicy.Writer with { ExternalDirectories = PermissionLevel.Deny }), TestContext.Current.CancellationToken);
+        await RunAsync(s);
+        Assert.Equal(["once"], server.Answers());
+    }
+
+    [Fact]
+    public async Task Other_server_requests_are_refused()
+    {
+        var server = new FakeOpenCode();
+        server.OnPrompt = (id, o) => { o.Transport.Out("""{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{"path":"x"}}"""); o.Result(id, """{"stopReason":"end_turn"}"""); };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        await RunAsync(s);
+        lock (server.Transport.Written) Assert.Single(server.Transport.Written, l => l.Contains("\"id\":7,\"error\":{\"code\":-32601"));
+    }
+
+    [Fact]
+    public async Task Approval_still_open_at_the_end_of_the_turn_is_cancelled()
+    {
+        var server = new FakeOpenCode { OnPrompt = (id, o) => { o.Transport.Out(Request(0)); o.Result(id, """{"stopReason":"end_turn"}"""); } };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        Assert.Equal([typeof(ApprovalRequested), typeof(ApprovalAutoResolved), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+        Assert.Equal((ApprovalDecision.Cancelled, "turn ended"), (((ApprovalAutoResolved)ev[1]).Decision, ((ApprovalAutoResolved)ev[1]).Reason));
+        Assert.False(await s.RespondToApprovalAsync("0", ApprovalDecision.Allow));
+        Assert.Empty(server.Answers());
+    }
+
+    [Fact]
+    public async Task Interrupt_sends_session_cancel_and_ends_interrupted()
+    {
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)), OnAnswer = (_, _, o) => o.Result(o.PromptId, """{"stopReason":"cancelled"}""") };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        await s.InterruptAsync();
+        Assert.Empty(server.Sent("session/cancel")); // idle
+        // The turn ends only once the open permission request is answered, as ACP demands of a client that cancels.
+        var ev = await RunAsync(s, async e => { if (e is ApprovalRequested) await s.InterruptAsync(); });
+        Assert.Equal("""{"sessionId":"ses_test"}""", Assert.Single(server.Sent("session/cancel")).ToJsonString());
+        Assert.Equal(["cancelled"], server.Answers());
+        Assert.Equal(ApprovalDecision.Cancelled, Assert.Single(ev.OfType<ApprovalAutoResolved>()).Decision);
+        Assert.Equal(TurnOutcome.Interrupted, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
+
+        // The interrupt belongs to that turn only.
+        server.OnPrompt = (id, o) => o.Result(id, """{"stopReason":"end_turn"}""");
+        Assert.Equal(TurnOutcome.Completed, Assert.IsType<TurnCompleted>((await RunAsync(s))[^1]).Outcome);
+    }
+
+    [Fact]
+    public async Task Process_exit_fails_the_turn_and_cancels_pending_approvals()
+    {
+        var server = new FakeOpenCode { OnPrompt = (_, o) => o.Transport.Out(Request(0)) };
+        await using var s = await Provider(server).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s, e => { if (e is ApprovalRequested) server.Transport.Exit(1); return Task.CompletedTask; });
+        Assert.Equal([typeof(ApprovalRequested), typeof(ApprovalAutoResolved), typeof(ProviderError), typeof(TurnCompleted)], ev.Select(e => e.GetType()));
+        Assert.Equal((ApprovalDecision.Cancelled, "process exited"), (((ApprovalAutoResolved)ev[1]).Decision, ((ApprovalAutoResolved)ev[1]).Reason));
+        Assert.Equal(ProviderErrorKind.ProcessExited, ((ProviderError)ev[2]).Kind);
+        Assert.Equal(TurnOutcome.Failed, ((TurnCompleted)ev[3]).Outcome);
+
+        // A turn on the dead session fails too instead of waiting.
+        var next = await RunAsync(s);
+        Assert.Equal([typeof(ProviderError), typeof(TurnCompleted)], next.Select(e => e.GetType()));
+    }
+
+    [Fact]
+    public async Task Unreachable_endpoint_error_reaches_the_turn()
+    {
+        var server = new FakeOpenCode { OnPrompt = (id, o) => o.Error(id, """{"code":-32603,"message":"Transport error KEY","data":{"errorName":"provider.transport"}}""".Replace("KEY", Key)) };
+        await using var s = await Provider(server, Endpoint).StartSessionAsync(Opts(), TestContext.Current.CancellationToken);
+        var ev = await RunAsync(s);
+        var error = Assert.Single(ev.OfType<ProviderError>());
+        Assert.Equal((ProviderErrorKind.Unreachable, "Transport error [REDACTED]"), (error.Kind, error.Message));
+        Assert.Equal(TurnOutcome.Failed, Assert.IsType<TurnCompleted>(ev[^1]).Outcome);
     }
 }

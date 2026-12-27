@@ -1,0 +1,135 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentWorkspace.Core.Abstractions;
+using AgentWorkspace.Core.Permissions;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Infrastructure;
+
+namespace AgentWorkspace.Providers.OpenCode;
+
+public sealed class OpenCodeProviderOptions
+{
+    public string ExecutablePath { get; set; } = "opencode";
+    /// <summary>Holds the generated config file of each running process.</summary>
+    public string ConfigDirectory { get; set; } = "";
+}
+
+/// <summary>OpenCode adapter using the Agent Client Protocol (<c>opencode acp</c>) over stdio.</summary>
+/// <param name="endpoint">Set for a custom endpoint: the provider then offers only that endpoint's models. Null uses the user's own OpenCode configuration.</param>
+/// <param name="customIds">IDs of all custom endpoints, whose models the built-in provider leaves out.</param>
+public sealed class OpenCodeProvider(OpenCodeProviderOptions options, ISecretRedactor redactor, OpenCodeEndpoint? endpoint = null,
+    Func<IReadOnlyCollection<string>>? customIds = null, LineTransportFactory? transportFactory = null) : IAgentProvider
+{
+    public const string ProviderId = "opencode";
+    private readonly LineTransportFactory _factory = transportFactory ?? (o => new ProcessLineTransport(ProcessHost.Start(o)));
+    private IReadOnlyList<ModelInfo>? _models;
+    private bool _keyRegistered;
+
+    private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    public string Id => endpoint?.Id ?? ProviderId;
+    public string DisplayName => endpoint?.Name ?? "OpenCode";
+
+    public ProviderCapabilities Capabilities { get; } = new()
+    {
+        Streaming = Support.NotVerified, SessionResume = Support.NotVerified, Interrupt = Support.NotVerified, HostApprovals = Support.NotVerified,
+        ModelDiscovery = Support.NotVerified, Effort = Support.NotVerified, McpClient = Support.NotVerified, UsageReporting = Support.NotVerified,
+        ReasoningSummaries = Support.NotVerified, OsSandbox = Support.Unsupported,
+        Notes = "Not yet verified against a real OpenCode.",
+    };
+
+    public EffectivePolicy DescribeEffectivePolicy(PermissionPolicy policy) => OpenCodePolicy.Describe(policy);
+
+    /// <summary>Starts <c>opencode acp</c> with its own config file. The caller deletes the file after disposing the process.</summary>
+    private (AcpRpc Rpc, string ConfigPath) StartServer(string cwd, string name, PermissionPolicy? policy)
+    {
+        var exe = ExecutableResolver.Resolve(options.ExecutablePath)
+            ?? throw new ProviderException(ProviderErrorKind.ExecutableNotFound, $"OpenCode executable not found: '{options.ExecutablePath}'. Set the path in Settings > Providers.");
+        var configPath = Path.GetFullPath(Path.Combine(options.ConfigDirectory, name + ".json"));
+        var env = new Dictionary<string, string?> { ["OPENCODE_CONFIG"] = configPath };
+        if (endpoint != null)
+        {
+            if (!_keyRegistered) { (redactor as SecretRedactor)?.Register(endpoint.ApiKey); _keyRegistered = true; }
+            env[OpenCodeConfig.KeyVariable(endpoint.Id)] = endpoint.ApiKey;
+        }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
+            File.WriteAllText(configPath, OpenCodeConfig.Build(endpoint, policy).ToJsonString());
+            return (new AcpRpc(_factory(new ProcessHostOptions { Executable = exe, Arguments = ["acp"], WorkingDirectory = cwd, Environment = env })), configPath);
+        }
+        catch (Exception ex)
+        {
+            OpenCodeSession.DeleteConfig(configPath);
+            if (ex is IOException or UnauthorizedAccessException) throw new ProviderException(ProviderErrorKind.Other, $"Could not write the OpenCode configuration: {ex.Message}", ex);
+            throw;
+        }
+    }
+
+    public async Task<ProviderStatus> GetStatusAsync(CancellationToken ct)
+    {
+        var exe = ExecutableResolver.Resolve(options.ExecutablePath);
+        if (exe == null) return new ProviderStatus(false, null, null, null, null, $"Executable not found: {options.ExecutablePath}");
+        try
+        {
+            var (vc, vo, ve) = await ProcessHost.RunAsync(exe, ["--version"], Home, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+            if (vc != 0) return new ProviderStatus(true, exe.DisplayPath, null, null, null, "opencode --version failed: " + ve.Trim());
+            var models = await FetchModelsAsync(ct).ConfigureAwait(false);
+            return endpoint != null && models.Count == 0
+                ? new ProviderStatus(true, exe.DisplayPath, vo.Trim(), false, "no models", $"No models from {endpoint.BaseUrl}. Check the URL and the API key.")
+                : new ProviderStatus(true, exe.DisplayPath, vo.Trim(), true, $"{models.Count} models", null);
+        }
+        catch (ProviderException ex) { return new ProviderStatus(true, exe.DisplayPath, null, null, null, ex.Message); }
+    }
+
+    public async Task<IReadOnlyList<ModelInfo>> ListModelsAsync(CancellationToken ct) => _models ?? await FetchModelsAsync(ct).ConfigureAwait(false);
+
+    /// <summary>Reads the models from a throwaway session.</summary>
+    private async Task<IReadOnlyList<ModelInfo>> FetchModelsAsync(CancellationToken ct)
+    {
+        var (rpc, configPath) = StartServer(Home, Guid.NewGuid().ToString("N"), null);
+        try
+        {
+            await OpenCodeSession.InitializeAsync(rpc, redactor, ct).ConfigureAwait(false);
+            var session = await OpenCodeSession.CallAsync(rpc, "session/new", new JsonObject { ["cwd"] = Home, ["mcpServers"] = new JsonArray() }, redactor, ct).ConfigureAwait(false);
+            var models = ReadModels(OpenCodeEventMapper.Prop(session, "configOptions"));
+            // An empty list is not kept: the endpoint may just be down.
+            _models = models.Count > 0 ? models : null;
+            try { await OpenCodeSession.CallAsync(rpc, "session/delete", new JsonObject { ["sessionId"] = OpenCodeEventMapper.Str(session, "sessionId") }, redactor, ct).ConfigureAwait(false); }
+            catch (ProviderException) { /* an empty session stays in OpenCode's list */ }
+            return models;
+        }
+        finally
+        {
+            try { await rpc.DisposeAsync().ConfigureAwait(false); }
+            finally { OpenCodeSession.DeleteConfig(configPath); }
+        }
+    }
+
+    private List<ModelInfo> ReadModels(JsonElement configOptions)
+    {
+        var option = OpenCodeSession.ConfigOption(configOptions, "model");
+        var current = OpenCodeEventMapper.Str(option, "currentValue");
+        var efforts = OpenCodeSession.OptionValues(OpenCodeSession.ConfigOption(configOptions, "effort")).Select(e => e.Value).Where(e => e is not ("" or "default")).ToList();
+        var prefix = endpoint == null ? "" : endpoint.Id + "/";
+        var hidden = endpoint == null ? customIds?.Invoke() ?? [] : [];
+        return [.. OpenCodeSession.OptionValues(option)
+            .Where(m => m.Value.Length > prefix.Length && m.Value.StartsWith(prefix, StringComparison.Ordinal) && !hidden.Contains(m.Value.Split('/')[0]))
+            .Select(m => new ModelInfo(m.Value[prefix.Length..], m.Name, null, efforts, null, m.Value == current))];
+    }
+
+    public async Task<IAgentSession> StartSessionAsync(SessionOptions o, CancellationToken ct)
+    {
+        if (!Directory.Exists(o.WorkingDirectory)) throw new ProviderException(ProviderErrorKind.Other, $"Working directory does not exist: {o.WorkingDirectory}");
+        if (OpenCodeSession.Orchestrator(o) is { } mcp) (redactor as SecretRedactor)?.Register(mcp.BearerToken);
+        var model = endpoint == null || o.Model.Length == 0 ? o.Model : $"{endpoint.Id}/{o.Model}";
+        var (rpc, configPath) = StartServer(o.WorkingDirectory, o.LocalSessionId, o.Permissions);
+        try { return await OpenCodeSession.CreateAsync(rpc, o, model, configPath, redactor, ct).ConfigureAwait(false); }
+        catch
+        {
+            try { await rpc.DisposeAsync().ConfigureAwait(false); }
+            finally { OpenCodeSession.DeleteConfig(configPath); }
+            throw;
+        }
+    }
+}

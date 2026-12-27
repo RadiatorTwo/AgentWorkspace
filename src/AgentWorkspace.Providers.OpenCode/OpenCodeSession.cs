@@ -1,0 +1,359 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading.Channels;
+using AgentWorkspace.Core.Abstractions;
+using AgentWorkspace.Core.Permissions;
+using AgentWorkspace.Core.Providers;
+using AgentWorkspace.Infrastructure;
+
+namespace AgentWorkspace.Providers.OpenCode;
+
+/// <summary>One <c>opencode acp</c> process hosting one session. Turns are strictly sequential.</summary>
+public sealed class OpenCodeSession : IAgentSession
+{
+    private sealed record Pending(OpenCodePolicy.Decision Decision, string Tool, string Summary, bool OffersAlways);
+
+    /// <summary>The generated config asks for permission only on this agent.</summary>
+    private const string Agent = "build";
+    private static readonly TimeSpan RpcTimeout = TimeSpan.FromSeconds(60);
+
+    private readonly AcpRpc _rpc;
+    private readonly SessionOptions _options;
+    private readonly string _configPath;
+    private readonly ISecretRedactor _redactor;
+    private readonly IReadOnlyList<string> _directories;
+    /// <summary>Guards the mapper state, the current turn and the order of its events: the read loop, the prompt's answer and the user's answers run on different threads.</summary>
+    private readonly Lock _gate = new();
+    private readonly OpenCodeMapperState _state = new();
+    private readonly ConcurrentDictionary<string, Pending> _pending = new();
+    /// <summary>Request kinds the user answered with "always allow". Only ever upgrades Ask; a Deny policy is never overridden.</summary>
+    private readonly ConcurrentDictionary<string, byte> _sessionGrants = new();
+    /// <summary>Null as soon as the turn has its TurnCompleted.</summary>
+    private Channel<AgentEvent>? _turn;
+    private int _turnActive;
+    private bool _rolePromptDue;
+
+    public string LocalSessionId => _options.LocalSessionId;
+    public string? ProviderSessionId { get; private set; }
+    public OwnedProcessIdentity? Process => _rpc.Transport.Identity;
+    public bool IsTurnActive => _turnActive != 0;
+
+    private OpenCodeSession(AcpRpc rpc, SessionOptions options, string configPath, ISecretRedactor redactor)
+    {
+        _rpc = rpc; _options = options; _configPath = configPath; _redactor = redactor;
+        _directories = [options.WorkingDirectory, .. options.AdditionalDirectories];
+        rpc.OnNotification = OnNotification;
+        rpc.OnServerRequest = OnServerRequest;
+        rpc.OnDiagnostic = (stream, line) => { lock (_gate) Emit(new RawDiagnostic(stream, Clip(line, 4000))); };
+        rpc.OnClosed = message => { lock (_gate) FailTurn(ProviderErrorKind.ProcessExited, message, "process exited"); };
+    }
+
+    /// <summary>The orchestrator MCP server this session gets; null when it has none or may not delegate.</summary>
+    internal static McpServerRef? Orchestrator(SessionOptions o) => o.Permissions.Delegation == PermissionLevel.Deny ? null : o.OrchestratorMcp;
+
+    /// <param name="modelValue">Value of OpenCode's <c>model</c> option (<c>provider/model</c>); empty keeps OpenCode's choice.</param>
+    /// <param name="configPath">The config file the process was started with. The session deletes it when it is disposed.</param>
+    public static async Task<OpenCodeSession> CreateAsync(AcpRpc rpc, SessionOptions o, string modelValue, string configPath, ISecretRedactor redactor, CancellationToken ct)
+    {
+        var session = new OpenCodeSession(rpc, o, configPath, redactor);
+        await InitializeAsync(rpc, redactor, ct).ConfigureAwait(false);
+
+        var servers = new JsonArray();
+        if (Orchestrator(o) is { } mcp)
+            servers.Add(new JsonObject
+            {
+                ["type"] = "http", ["name"] = mcp.Name, ["url"] = mcp.Url,
+                ["headers"] = new JsonArray(new JsonObject { ["name"] = "Authorization", ["value"] = "Bearer " + mcp.BearerToken }),
+            });
+        var p = new JsonObject { ["cwd"] = o.WorkingDirectory, ["additionalDirectories"] = new JsonArray([.. o.AdditionalDirectories.Select(d => (JsonNode)d)]), ["mcpServers"] = servers };
+        JsonElement result;
+        if (!string.IsNullOrEmpty(o.ResumeProviderSessionId))
+        {
+            p["sessionId"] = o.ResumeProviderSessionId;
+            session.ProviderSessionId = o.ResumeProviderSessionId;
+            lock (session._gate) session._state.CostBaseline = null;
+            result = await CallAsync(rpc, "session/resume", p, redactor, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await CallAsync(rpc, "session/new", p, redactor, ct).ConfigureAwait(false);
+            session.ProviderSessionId = OpenCodeEventMapper.Str(result, "sessionId");
+            if (session.ProviderSessionId.Length == 0) throw new ProviderException(ProviderErrorKind.Protocol, "OpenCode did not return a session id.");
+            session._rolePromptDue = o.RolePrompt.Length > 0;
+        }
+
+        var options = OpenCodeEventMapper.Prop(result, "configOptions");
+        async Task SetAsync(string id, string value) =>
+            options = OpenCodeEventMapper.Prop(await CallAsync(rpc, "session/set_config_option",
+                new JsonObject { ["sessionId"] = session.ProviderSessionId, ["configId"] = id, ["value"] = value }, redactor, ct).ConfigureAwait(false), "configOptions");
+        string CurrentAgent() => OpenCodeEventMapper.Str(ConfigOption(options, "mode"), "currentValue");
+
+        // Fail closed: under any other agent OpenCode would run tools without asking the host.
+        if (CurrentAgent() != Agent && OptionValues(ConfigOption(options, "mode")).Any(v => v.Value == Agent)) await SetAsync("mode", Agent).ConfigureAwait(false);
+        if (CurrentAgent() != Agent)
+            throw new ProviderException(ProviderErrorKind.PolicyUnenforceable, $"OpenCode does not run the session as its '{Agent}' agent, the only one that asks for permission. The session was not started.");
+        if (modelValue.Length > 0)
+        {
+            if (!OptionValues(ConfigOption(options, "model")).Any(v => v.Value == modelValue))
+                throw new ProviderException(ProviderErrorKind.ModelUnavailable, $"OpenCode does not offer the model '{modelValue}'.");
+            await SetAsync("model", modelValue).ConfigureAwait(false);
+        }
+        if (o.Effort.Length > 0 && ConfigOption(options, "effort").ValueKind == JsonValueKind.Object) await SetAsync("effort", o.Effort).ConfigureAwait(false);
+        return session;
+    }
+
+    internal static Task InitializeAsync(AcpRpc rpc, ISecretRedactor redactor, CancellationToken ct) => CallAsync(rpc, "initialize", new JsonObject
+    {
+        ["protocolVersion"] = 1, ["clientCapabilities"] = new JsonObject(), ["clientInfo"] = new JsonObject { ["name"] = "agentworkspace", ["version"] = "0.1.0" },
+    }, redactor, ct);
+
+    /// <summary>A request outside a turn. Failures become a <see cref="ProviderException"/> whose text is redacted; the original is not attached, since it is not.</summary>
+    internal static async Task<JsonElement> CallAsync(AcpRpc rpc, string method, JsonObject p, ISecretRedactor redactor, CancellationToken ct)
+    {
+        try { return await rpc.RequestAsync(method, p, RpcTimeout, ct).ConfigureAwait(false); }
+        catch (AcpRpcException ex) { throw new ProviderException(OpenCodeEventMapper.Classify(ex.Error), $"OpenCode refused '{method}': {redactor.Redact(ex.Message)}"); }
+        catch (ProviderException ex) { throw new ProviderException(ex.Kind, redactor.Redact(ex.Message)); }
+    }
+
+    /// <summary>The entry of <c>configOptions</c> with that id; undefined when there is none.</summary>
+    internal static JsonElement ConfigOption(JsonElement configOptions, string id) =>
+        configOptions.ValueKind == JsonValueKind.Array ? configOptions.EnumerateArray().FirstOrDefault(o => OpenCodeEventMapper.Str(o, "id") == id) : default;
+
+    /// <summary>The values of a select option. Groups of values are flattened.</summary>
+    internal static IEnumerable<(string Value, string Name)> OptionValues(JsonElement option) => OpenCodeEventMapper.Items(option, "options").SelectMany(o =>
+        OpenCodeEventMapper.Prop(o, "options").ValueKind == JsonValueKind.Array ? OptionValues(o) : [(OpenCodeEventMapper.Str(o, "value"), OpenCodeEventMapper.Str(o, "name"))]);
+
+    // Emit, CancelPending and FailTurn are called with _gate held.
+    private void Emit(AgentEvent e) => _turn?.Writer.TryWrite(e switch
+    {
+        // The agent can read the endpoint's key from its environment, so it can turn up in anything it writes.
+        TextDelta x => x with { Text = _redactor.Redact(x.Text) },
+        MessageCompleted x => x with { Text = _redactor.Redact(x.Text) },
+        ReasoningSummary x => x with { Text = _redactor.Redact(x.Text) },
+        ToolCallStarted x => x with { InputJson = _redactor.Redact(x.InputJson) },
+        ToolCallCompleted x => x with { Output = _redactor.Redact(x.Output) },
+        ProviderError x => x with { Message = _redactor.Redact(x.Message) },
+        TurnCompleted x => x with { FinalText = _redactor.Redact(x.FinalText), Error = x.Error == null ? null : _redactor.Redact(x.Error) },
+        _ => e,
+    });
+
+    private void CancelPending(string reason)
+    {
+        foreach (var id in _pending.Keys)
+            if (_pending.TryRemove(id, out var p)) Emit(new ApprovalAutoResolved(id, p.Decision.Category, p.Tool, p.Summary, ApprovalDecision.Cancelled, reason));
+    }
+
+    private void FailTurn(ProviderErrorKind kind, string message, string pendingReason)
+    {
+        CancelPending(pendingReason);
+        if (_turn == null) return;
+        Emit(new ProviderError(kind, message));
+        Emit(new TurnCompleted(_state.InterruptRequested ? TurnOutcome.Interrupted : TurnOutcome.Failed, _state.LastAgentMessage, message));
+        _turn = null;
+    }
+
+    private void OnNotification(string method, JsonElement p)
+    {
+        lock (_gate)
+        {
+            var any = false;
+            if (method == "session/update")
+                foreach (var e in OpenCodeEventMapper.MapUpdate(OpenCodeEventMapper.Prop(p, "update"), _state)) { any = true; Emit(e); }
+            if (!any && p.ValueKind != JsonValueKind.Undefined) Emit(new RawDiagnostic("stdout", Clip(method + " " + p.GetRawText(), 4000)));
+        }
+    }
+
+    private void OnServerRequest(string idRaw, string method, JsonElement p)
+    {
+        if (method != "session/request_permission")
+        {
+            _ = SendAsync(() => _rpc.RespondErrorAsync(idRaw, -32601, $"Unsupported server request: {method}"));
+            lock (_gate) Emit(new RawDiagnostic("stdout", $"declined unsupported server request {method}"));
+            return;
+        }
+        OpenCodePolicy.Decision d; string tool = "", summary = "";
+        try
+        {
+            var call = OpenCodeEventMapper.Prop(p, "toolCall");
+            var kind = OpenCodeEventMapper.Str(call, "kind");
+            var title = OpenCodeEventMapper.Str(call, "title");
+            var command = OpenCodeEventMapper.Str(OpenCodeEventMapper.Prop(call, "rawInput"), "command") is { Length: > 0 } c ? c : title;
+            tool = OpenCodeEventMapper.Str(call, "name");
+            summary = Clip(kind == "execute" ? command : title, 400);
+            d = OpenCodePolicy.Classify(_options.Permissions, kind, tool, command, Paths(call), _directories, Orchestrator(_options)?.Name);
+        }
+        // A string that is not valid Unicode cannot be read, so it cannot be judged.
+        catch (InvalidOperationException) { d = new(PermissionCategory.Commands, PermissionLevel.Deny, "unreadable request"); }
+
+        string? answer;
+        lock (_gate)
+        {
+            if (d.Level == PermissionLevel.Deny)
+            {
+                answer = "reject";
+                _state.RejectedSummary = summary;
+                Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Deny, $"policy denies {d.Reason}"));
+            }
+            else if (d.Level == PermissionLevel.Allow || _sessionGrants.ContainsKey(d.GrantKey))
+            {
+                answer = "once";
+                Emit(new ApprovalAutoResolved(idRaw, d.Category, tool, summary, ApprovalDecision.Allow, d.Level == PermissionLevel.Allow ? $"policy allows {d.Reason}" : $"user always allows {d.Reason} in this session"));
+            }
+            else if (_turn == null || _state.InterruptRequested) answer = null; // Nobody is left to answer it.
+            else
+            {
+                _pending[idRaw] = new Pending(d, tool, summary, OpenCodeEventMapper.Items(p, "options").Any(o => OpenCodeEventMapper.Str(o, "optionId") == "always"));
+                Emit(new ApprovalRequested(idRaw, d.Category, tool, summary, Clip(p.GetRawText(), 4000)));
+                return;
+            }
+        }
+        _ = AnswerAsync(idRaw, answer);
+    }
+
+    /// <summary>Every path a request names. An entry that names none that can be read becomes "", which the policy treats as outside.</summary>
+    private static List<string> Paths(JsonElement call)
+    {
+        var input = OpenCodeEventMapper.Prop(call, "rawInput");
+        var paths = OpenCodeEventMapper.Items(call, "locations").Select(l => OpenCodeEventMapper.Str(l, "path")).ToList();
+        foreach (var field in new[] { "path", "filePath" })
+            if (OpenCodeEventMapper.Prop(input, field).ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null)) paths.Add(OpenCodeEventMapper.Str(input, field));
+        return paths.ConvertAll(path => !path.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? path
+            : Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri is { IsFile: true, Query: "", Fragment: "" } ? uri.LocalPath : "");
+    }
+
+    /// <param name="optionId">Null answers that the request was cancelled.</param>
+    /// <returns>False when the process no longer takes the answer.</returns>
+    private Task<bool> AnswerAsync(string idRaw, string? optionId) => SendAsync(() => _rpc.RespondAsync(idRaw, new JsonObject
+    {
+        ["outcome"] = optionId == null ? new JsonObject { ["outcome"] = "cancelled" } : new JsonObject { ["outcome"] = "selected", ["optionId"] = optionId },
+    }));
+
+    private static async Task<bool> SendAsync(Func<Task> send)
+    {
+        try { await send().ConfigureAwait(false); return true; }
+        catch (ProviderException) { return false; }
+    }
+
+    public async Task<bool> RespondToApprovalAsync(string providerRequestId, ApprovalDecision decision, string? reason = null)
+    {
+        Pending? pending;
+        var covered = new List<string>();
+        lock (_gate)
+        {
+            if (_rpc.IsClosed || !_pending.TryRemove(providerRequestId, out pending)) return false;
+            if (decision == ApprovalDecision.Deny) _state.RejectedSummary = pending.Summary;
+            if (decision == ApprovalDecision.AllowAlways)
+            {
+                _sessionGrants[pending.Decision.GrantKey] = 0;
+                // Requests of the same kind that are already waiting are covered by the answer as well.
+                foreach (var (id, other) in _pending)
+                {
+                    if (other.Decision.GrantKey != pending.Decision.GrantKey || !_pending.TryRemove(id, out _)) continue;
+                    covered.Add(id);
+                    Emit(new ApprovalAutoResolved(id, other.Decision.Category, other.Tool, other.Summary, ApprovalDecision.Allow, $"user always allows {other.Decision.Reason} in this session"));
+                }
+            }
+        }
+        var delivered = await AnswerAsync(providerRequestId, decision switch
+        {
+            ApprovalDecision.AllowAlways when pending.OffersAlways => "always",
+            ApprovalDecision.Allow or ApprovalDecision.AllowAlways => "once",
+            ApprovalDecision.Cancelled => null,
+            _ => "reject",
+        }).ConfigureAwait(false);
+        foreach (var id in covered) await AnswerAsync(id, "once").ConfigureAwait(false);
+        return delivered;
+    }
+
+    public async Task InterruptAsync()
+    {
+        List<string> open;
+        lock (_gate)
+        {
+            if (_turn == null || _rpc.IsClosed) return;
+            _state.InterruptRequested = true;
+            open = [.. _pending.Keys];
+            CancelPending("interrupted");
+        }
+        // If OpenCode does not react, the pump terminates the process after the grace period.
+        await SendAsync(() => _rpc.NotifyAsync("session/cancel", new JsonObject { ["sessionId"] = ProviderSessionId })).ConfigureAwait(false);
+        // ACP requires a client that cancels to answer the open permission requests with "cancelled".
+        foreach (var id in open) await AnswerAsync(id, null).ConfigureAwait(false);
+    }
+
+    public async IAsyncEnumerable<AgentEvent> RunTurnAsync(string prompt, [EnumeratorCancellation] CancellationToken ct)
+    {
+        if (Interlocked.CompareExchange(ref _turnActive, 1, 0) != 0) throw new InvalidOperationException("A turn is already active on this session.");
+        var channel = Channel.CreateUnbounded<AgentEvent>(new UnboundedChannelOptions { SingleReader = true });
+        try
+        {
+            lock (_gate)
+            {
+                // Clears what a turn without an answer, or a late update, left behind.
+                _state.EndTurn();
+                _turn = channel;
+                var blocks = new JsonArray();
+                if (_rolePromptDue) blocks.Add(new JsonObject { ["type"] = "text", ["text"] = _options.RolePrompt, ["annotations"] = new JsonObject { ["audience"] = new JsonArray("assistant") } });
+                _rolePromptDue = false;
+                blocks.Add(new JsonObject { ["type"] = "text", ["text"] = prompt });
+                // Written under the lock, so that the cancel notification of an interrupt cannot overtake the prompt.
+                _ = FinishTurnAsync(_rpc.RequestAsync("session/prompt", new JsonObject { ["sessionId"] = ProviderSessionId, ["prompt"] = blocks }, null, CancellationToken.None), channel);
+            }
+            await foreach (var e in TurnPump.PumpAsync(channel.Reader, InterruptAsync, _rpc.Transport.Kill, _options.IdleTimeout, () => !_pending.IsEmpty, () => _redactor.Redact(_state.LastAgentMessage), "OpenCode", ct).ConfigureAwait(false))
+                yield return e;
+        }
+        finally
+        {
+            lock (_gate) _turn = null;
+            Volatile.Write(ref _turnActive, 0);
+        }
+    }
+
+    /// <summary>Waits for the answer to the prompt and ends the turn with it.</summary>
+    private async Task FinishTurnAsync(Task<JsonElement> prompt, Channel<AgentEvent> turn)
+    {
+        Func<IEnumerable<AgentEvent>> map;
+        try
+        {
+            var result = await prompt.ConfigureAwait(false);
+            map = () => OpenCodeEventMapper.MapPromptResult(result, _state);
+        }
+        catch (AcpRpcException ex)
+        {
+            var error = ex.Error with { Message = _redactor.Redact(ex.Error.Message) };
+            map = () => OpenCodeEventMapper.MapPromptError(error, _state, DateTimeOffset.UtcNow);
+        }
+        catch (ProviderException ex)
+        {
+            // The process is gone. OnClosed reports the same; whichever comes first ends the turn.
+            lock (_gate) if (_turn == turn) FailTurn(ex.Kind, ex.Message, "process exited");
+            return;
+        }
+        lock (_gate)
+        {
+            if (_turn != turn) return;
+            CancelPending("turn ended");
+            foreach (var e in map()) Emit(e);
+            _turn = null;
+        }
+    }
+
+    /// <summary>Redacts before cutting, so that no part of a secret survives at the cut.</summary>
+    private string Clip(string s, int length) => _redactor.Redact(s) is var r && r.Length > length ? r[..length] + "…" : r;
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await _rpc.DisposeAsync().ConfigureAwait(false); }
+        finally { DeleteConfig(_configPath); }
+    }
+
+    /// <summary>A file that cannot be deleted stays behind; it holds no secret.</summary>
+    internal static void DeleteConfig(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+}
